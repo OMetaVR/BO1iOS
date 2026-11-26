@@ -1,0 +1,28 @@
+# Never commit game-derived material (anti-piracy policy)
+/private/
+/gamefiles/
+/generated/
+*.exe
+*.dll
+*.ff
+*.iwd
+*.wad
+*.cdx
+*.bik
+*.upk
+*.pck
+*.ipa
+# build / third-party checkouts
+/build/
+/third_party/
+*.o
+*.a
+/tools/.venv/
+# local logs, caches, internal notes, and analysis outputs derived from the game binary
+fault.log
+unresolved.log
+__pycache__/
+*.pyc
+/tools/analysis/out/
+/docs/HANDOFF.md
+/lifter/target/

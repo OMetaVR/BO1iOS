@@ -1,0 +1,27 @@
+# Lifter configuration for Call of Duty: Black Ops (PC, SP/Zombies binary).
+# Addresses, names and hashes only. No game bytes.
+
+# Imports that never return (dll!name, lower-case dll).
+noreturn_imports = [
+  "kernel32.dll!ExitProcess",
+  "kernel32.dll!ExitThread",
+  "kernel32.dll!FatalExit",
+  "kernel32.dll!FatalAppExitA",
+  "kernel32.dll!FatalAppExitW",
+  "kernel32.dll!TerminateProcess",
+]
+
+# Functions (module!export or absolute address) that never return.
+noreturn = []
+
+# Module list. BlackOps.exe has no .reloc table and must stay at its preferred base 0x400000.
+# binkw32.dll is statically imported by BlackOps.exe and keeps its preferred base 0x18000000.
+[[module]]
+name = "BlackOps.exe"
+relpath = "BlackOps.exe"
+base = 0x400000
+
+[[module]]
+name = "binkw32.dll"
+relpath = "binkw32.dll"
+base = 0x18000000
