@@ -219,22 +219,22 @@ TEST(attributes_and_full_paths) {
     CHECK(vfs_canon("\\\\?\\C:\\a\\b") == "C:\\a\\b");
     CHECK(vfs_canon("C:\\a\\b\\") == "C:\\a\\b");
     CHECK(vfs_canon("rel.txt") == vfs_getcwd() + "\\rel.txt");
-    CHECK(vfs_canon("..\\x") == std::string(GAME) + "\\Binaries\\x");
+    CHECK(vfs_canon("Binaries\\Win32\\..\\x") == std::string(GAME) + "\\Binaries\\x");
     // GetFullPathName / GetCurrentDirectory
     uint32_t buf = t::galloc(1040), part = t::galloc(4);
-    uint32_t n = t::hle("kernel32.dll", "GetFullPathNameW", {t::gwstr8("..\\..\\Foo\\bar.txt"), 520, buf, part}).eax();
+    uint32_t n = t::hle("kernel32.dll", "GetFullPathNameW", {t::gwstr8("Foo\\bar.txt"), 520, buf, part}).eax();
     std::string full = utf16_to_utf8((uint16_t *)gp(buf), n);
     CHECK(full == std::string(GAME) + "\\Foo\\bar.txt");
     CHECK_EQ(rd32(part), buf + (uint32_t)(full.rfind('\\') + 1) * 2);
-    CHECK_EQ(t::hle("kernel32.dll", "GetFullPathNameW", {t::gwstr8("..\\..\\Foo\\bar.txt"), 4, buf, 0}).eax(), (uint32_t)full.size() + 1);   // too small: needed size
+    CHECK_EQ(t::hle("kernel32.dll", "GetFullPathNameW", {t::gwstr8("Foo\\bar.txt"), 4, buf, 0}).eax(), (uint32_t)full.size() + 1);   // too small: needed size
     n = t::hle("kernel32.dll", "GetCurrentDirectoryW", {520, buf}).eax();
-    CHECK(utf16_to_utf8((uint16_t *)gp(buf), n) == std::string(GAME) + "\\Binaries\\Win32");
+    CHECK(utf16_to_utf8((uint16_t *)gp(buf), n) == std::string(GAME));
     CHECK_EQ(t::hle("kernel32.dll", "SetCurrentDirectoryW", {t::gwstr8(gp_("DishonoredGame"))}).eax(), 1u);
     // relative open after chdir
     uint32_t h = create_file("Config\\default.ini", GR, 3);
     CHECK(h != 0xFFFFFFFFu);
     t::hle("kernel32.dll", "CloseHandle", {h});
-    t::hle("kernel32.dll", "SetCurrentDirectoryW", {t::gwstr8(gp_("Binaries\\Win32"))});
+    t::hle("kernel32.dll", "SetCurrentDirectoryW", {t::gwstr8(GAME)});
     // known folders
     CHECK_EQ(t::hle("shell32.dll", "SHGetFolderPathW", {0, 0x8005, 0, 0, buf}).eax(), 0u);       // CSIDL_PERSONAL | CREATE
     CHECK(utf16_to_utf8((uint16_t *)gp(buf), gwcslen(buf)) == DOCS);

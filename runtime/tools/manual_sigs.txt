@@ -5,6 +5,7 @@
 # Entries marked "unverified" were written from memory of the public headers; check against the call sites
 # in the lifted code before relying on them.
 steam_api.dll	SteamAPI_Init	C	0	1	returns bool true
+steam_api.dll	SteamAPI_RestartAppIfNecessary	C	4	0	returns bool false (do not restart)
 steam_api.dll	SteamAPI_Shutdown	C	0	0
 steam_api.dll	SteamAPI_RunCallbacks	C	0	0
 steam_api.dll	SteamAPI_RegisterCallback	C	8	0	(CCallbackBase*, int)
@@ -14,7 +15,10 @@ steam_api.dll	SteamAPI_UnregisterCallResult	C	8	0
 steam_api.dll	SteamApps	C	0	0	returns interface ptr (stub: NULL)
 steam_api.dll	SteamFriends	C	0	0
 steam_api.dll	SteamGameServer	C	0	0
+steam_api.dll	SteamGameServer_Init	C	24	0
+steam_api.dll	SteamGameServer_RunCallbacks	C	0	0
 steam_api.dll	SteamGameServer_Shutdown	C	0	0
+steam_api.dll	SteamMasterServerUpdater	C	0	0
 steam_api.dll	SteamMatchmaking	C	0	0
 steam_api.dll	SteamMatchmakingServers	C	0	0
 steam_api.dll	SteamNetworking	C	0	0
@@ -22,6 +26,13 @@ steam_api.dll	SteamRemoteStorage	C	0	0
 steam_api.dll	SteamUser	C	0	0
 steam_api.dll	SteamUserStats	C	0	0
 steam_api.dll	SteamUtils	C	0	0
+d3dx9_43.dll	D3DXCompileShader	S	40	0x80004005	E_FAIL
+d3dx9_43.dll	D3DXSaveSurfaceToFileA	S	20	0x80004005	E_FAIL
+d3dx9_43.dll	D3DXCreateBuffer	S	8	0x80004005	E_FAIL
+d3dx9_43.dll	D3DXGetShaderConstantTable	S	8	0x80004005	E_FAIL
+d3dx9_43.dll	D3DXGetShaderInputSemantics	S	12	0x80004005	E_FAIL
+d3dx9_43.dll	D3DXGetShaderOutputSemantics	S	12	0x80004005	E_FAIL
+psapi.dll	GetProcessMemoryInfo	S	12	0	BOOL(HANDLE, PPROCESS_MEMORY_COUNTERS, DWORD)
 libcurl.dll	curl_global_init	C	4	0
 libcurl.dll	curl_global_cleanup	C	0	0
 libcurl.dll	curl_easy_init	C	0	0	NULL: caller must treat as failure

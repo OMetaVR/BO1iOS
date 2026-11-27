@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-#define GUEST_ABI_VERSION 3
+#define GUEST_ABI_VERSION 4
 
 /* ---- Guest memory -------------------------------------------------------------------------------
  * One 4 GiB reservation. A guest pointer is a u32 offset from guest_base. Every u32 is in range;
@@ -147,6 +147,10 @@ typedef struct GuestThread {
     GuestPad *pads;        /* innermost registered landing pad */
     uint32_t resume_target;/* continuation being resumed (valid when a pad's _setjmp returns non-zero) */
     uint32_t resume_ebp;
+    /* XMM0-7 (and MMX0-7 as entries 8-15): x86 vector registers are global state. LTCG/SSE2 code returns floats in xmm0 and
+     * passes them in xmm registers between internal functions, so lifted functions that touch a vector register load it here at
+     * entry, store the ones they write before returning, and spill/reload around calls that may reach vector code. */
+    uint64_t xmm[16][2];
 } GuestThread;
 
 extern _Thread_local GuestThread *guest_thread;

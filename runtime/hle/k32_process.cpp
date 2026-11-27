@@ -626,6 +626,58 @@ uint32_t k32_FormatMessageA(uint32_t flags, uint32_t, uint32_t id, uint32_t, uin
     return (uint32_t)s.size();
 }
 
+uint32_t k32_SetPriorityClass(uint32_t, uint32_t) { return 1; }
+uint32_t k32_SetThreadExecutionState(uint32_t flags) { return flags ? flags : 0x80000000u; }
+uint32_t k32_OpenProcess(uint32_t, uint32_t, uint32_t pid) {
+    if (pid == process_id()) {
+        KProcess *p = kprocess();
+        p->add_ref();
+        return handle_alloc(p);
+    }
+    set_last_error(ERR_ACCESS_DENIED);
+    return 0;
+}
+
+struct KSnapshot : KObject {
+    std::vector<const LoadedModule *> mods;
+    size_t idx = 0;
+    KSnapshot() : KObject(KType::Other) {}
+};
+uint32_t k32_CreateToolhelp32Snapshot(uint32_t flags, uint32_t) {
+    auto *s = new KSnapshot();
+    if (flags & 0x18) {   // TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32
+        for (const LoadedModule *m : module_list())
+            if (!m->fake) s->mods.push_back(m);
+    }
+    return handle_alloc(s);
+}
+static uint32_t fill_mod_entry32(const LoadedModule *m, uint32_t p) {
+    uint32_t sz = rd32(p);
+    if (sz < 548) { set_last_error(ERR_INVALID_PARAMETER); return 0; }
+    memset(guest_base + p + 4, 0, sz - 4);
+    wr32(p + 4, 1);                 // th32ModuleID
+    wr32(p + 8, process_id());      // th32ProcessID
+    wr32(p + 12, 1);                // GlblcntUsage
+    wr32(p + 16, 1);                // ProccntUsage
+    wr32(p + 20, m->base);          // modBaseAddr
+    wr32(p + 24, m->size);          // modBaseSize
+    wr32(p + 28, m->base);          // hModule
+    write_astr(p + 32, 256, m->name);
+    write_astr(p + 288, 260, m->guest_path);
+    return 1;
+}
+uint32_t k32_Module32First(uint32_t h, uint32_t pe) {
+    auto s = handle_ref<KSnapshot>(h, KType::Other);
+    if (!s || s->mods.empty()) { set_last_error(18); return 0; }   // ERROR_NO_MORE_FILES
+    s->idx = 1;
+    return fill_mod_entry32(s->mods[0], pe);
+}
+uint32_t k32_Module32Next(uint32_t h, uint32_t pe) {
+    auto s = handle_ref<KSnapshot>(h, KType::Other);
+    if (!s || s->idx >= s->mods.size()) { set_last_error(18); return 0; }
+    return fill_mod_entry32(s->mods[s->idx++], pe);
+}
+
 }  // namespace
 
 HLE("kernel32.dll", "GetEnvironmentVariableA", Stdcall, k32_GetEnvironmentVariableA);
@@ -713,5 +765,11 @@ HLE("kernel32.dll", "CreateProcessA", Stdcall, k32_CreateProcessA);
 HLE("kernel32.dll", "CreateProcessW", Stdcall, k32_CreateProcessW);
 HLE("kernel32.dll", "FormatMessageW", Stdcall, k32_FormatMessageW);
 HLE("kernel32.dll", "FormatMessageA", Stdcall, k32_FormatMessageA);
+HLE("kernel32.dll", "SetPriorityClass", Stdcall, k32_SetPriorityClass);
+HLE("kernel32.dll", "SetThreadExecutionState", Stdcall, k32_SetThreadExecutionState);
+HLE("kernel32.dll", "OpenProcess", Stdcall, k32_OpenProcess);
+HLE("kernel32.dll", "CreateToolhelp32Snapshot", Stdcall, k32_CreateToolhelp32Snapshot);
+HLE("kernel32.dll", "Module32First", Stdcall, k32_Module32First);
+HLE("kernel32.dll", "Module32Next", Stdcall, k32_Module32Next);
 
 }  // namespace dish

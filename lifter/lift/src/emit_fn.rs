@@ -15,7 +15,34 @@ impl<'a> Emitter<'a> {
         self.line(&format!("GUEST_ST_LOCAL(uint32_t, esp - 4u, {:#x}u);", ret_addr));
     }
 
-    pub fn emit_call(&mut self, target: &CallTarget, ret_addr: u32) {
+    pub fn emit_call(&mut self, key: (u32, u32), target: &CallTarget, ret_addr: u32) {
+        let live_after = self.vr_live_after.get(&key).copied().unwrap_or(0);
+        let (store_mask, reload_mask) = if self.vr_mask == 0 {
+            (0u16, 0u16)
+        } else {
+            match target {
+                CallTarget::Direct(a) => {
+                    if self.callees.ovr(*a).map_or(false, |(_, k)| k == OvrKind::GuestFn) {
+                        (0, 0)
+                    } else {
+                        let sig = self.callees.sig(*a);
+                        (sig.vr_in() | (live_after & sig.vr_out()), live_after & sig.vr_written)
+                    }
+                }
+                CallTarget::Indirect(_) => (live_after, live_after),
+                CallTarget::Hle(_) => (0, 0),
+            }
+        };
+        if store_mask != 0 {
+            self.vr_store_mask(store_mask);
+        }
+        self.emit_call_inner(target, ret_addr);
+        if reload_mask != 0 {
+            self.vr_reload_mask(reload_mask);
+        }
+    }
+
+    fn emit_call_inner(&mut self, target: &CallTarget, ret_addr: u32) {
         match target {
             CallTarget::Direct(a) => {
                 if let Some((host, kind)) = self.callees.ovr(*a) {
@@ -280,12 +307,26 @@ impl<'a> Emitter<'a> {
                     }
                 };
                 // x87 st0 return handled by FpRetStore ops inserted before the terminator
+                self.vr_store_mask(self.me.vr_out());
                 let r = format!("guest_ret(eax, edx, {pe})");
                 let s = self.wrap_ret(&r);
                 self.line(&s);
             }
             Term::TailCall(t) => {
                 let t = t.clone();
+                let me_out = self.me.vr_out();
+                let store_mask = match &t {
+                    CallTarget::Direct(a) => {
+                        if self.callees.ovr(*a).map_or(false, |(_, k)| k == OvrKind::GuestFn) {
+                            me_out
+                        } else {
+                            let sig = self.callees.sig(*a);
+                            sig.vr_in() | me_out
+                        }
+                    }
+                    CallTarget::Hle(_) | CallTarget::Indirect(_) => me_out,
+                };
+                self.vr_store_mask(store_mask);
                 self.emit_tail(&t, b.term_addr);
             }
             Term::Unreachable => self.line("__builtin_trap();"),

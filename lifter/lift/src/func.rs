@@ -369,9 +369,59 @@ pub fn build_func(ctx: &LiftCtx, mi: usize, entry: u32, inline: &HashSet<u32>) -
 /// the continuation expects (as _JumpToContinuation / the __except prologue do) and jumps to the continuation, so the analyses see
 /// the resumed path with the frame's real stack state.
 fn add_resume(func: &mut Func, conts: &[crate::ehcont::Cont], bidx: &HashMap<u32, u32>, tail_edges: &mut Vec<(u32, u32)>, unsupported: &mut Vec<(u32, String)>) {
+    let (sj, eh): (Vec<crate::ehcont::Cont>, Vec<crate::ehcont::Cont>) = conts.iter().partition(|c| c.kind == crate::ehcont::ContKind::Setjmp);
+    // one GuestPad (one host jmp_buf) per lifted frame: a frame can resume at the continuations of one landing pad only
+    if !eh.is_empty() && !sj.is_empty() || sj.len() > 1 {
+        unsupported.push((func.entry, format!("{} EH and {} setjmp continuations: only one landing pad per function", eh.len(), sj.len())));
+    }
+    if !eh.is_empty() {
+        add_eh_resume(func, &eh, bidx, tail_edges, unsupported);
+    } else if let Some(c) = sj.first() {
+        add_setjmp_resume(func, c, bidx, tail_edges, unsupported);
+    }
+}
+
+/// setjmp landing pad: the block that starts at the return address of `call _setjmp3` becomes ResumeSetup + Switch { the block's
+/// original body (moved to a new block), resume block }. longjmp restores esp/ebx/esi/edi/ebp and jumps there with its value in eax;
+/// the runtime parks those registers in the TEB (ehcont::TEB_RESUME_REGS) and the resume block reloads them.
+fn add_setjmp_resume(func: &mut Func, c: &crate::ehcont::Cont, bidx: &HashMap<u32, u32>, tail_edges: &mut Vec<(u32, u32)>, unsupported: &mut Vec<(u32, String)>) {
+    let Some(&cb) = bidx.get(&c.addr) else {
+        unsupported.push((func.entry, format!("setjmp continuation {:#x} is not a block start: landing pad not created", c.addr)));
+        return;
+    };
+    let cb = cb as usize;
+    let body = func.blocks.len() as u32;
+    let insts = std::mem::take(&mut func.blocks[cb].insts);
+    let term = std::mem::replace(&mut func.blocks[cb].term, Term::Unreachable);
+    let term_addr = func.blocks[cb].term_addr;
+    func.blocks.push(Block { addr: 0, insts, term, term_addr });
+    for te in tail_edges.iter_mut() {
+        if te.0 == cb as u32 {
+            te.0 = body;
+        }
+    }
+    let regs = [Gpr::Esp, Gpr::Eax, Gpr::Ebx, Gpr::Esi, Gpr::Edi];
+    let ld: Vec<Inst> = regs
+        .iter()
+        .enumerate()
+        .map(|(k, g)| {
+            let mut m = Mem::abs((crate::ehcont::TEB_RESUME_REGS + 4 * k as i32) as u32);
+            m.fs = true;
+            Inst { addr: c.addr, op: Op::Ld { ty: Ty::I32, d: Place::Gpr(*g), m } }
+        })
+        .collect();
+    let resume = func.blocks.len() as u32;
+    func.blocks.push(Block { addr: 0, insts: ld, term: Term::Jmp(body), term_addr: c.addr });
+    let sel = func.new_tmp(Ty::I32);
+    func.blocks[cb].insts = vec![Inst { addr: c.addr, op: Op::ResumeSetup { d: Place::Tmp(sel), conts: vec![c.addr] } }];
+    func.blocks[cb].term = Term::Switch { idx: Opnd::P(Place::Tmp(sel)), targets: vec![body, resume] };
+    func.blocks[cb].term_addr = c.addr;
+}
+
+fn add_eh_resume(func: &mut Func, conts: &[crate::ehcont::Cont], bidx: &HashMap<u32, u32>, tail_edges: &mut Vec<(u32, u32)>, unsupported: &mut Vec<(u32, String)>) {
     let ebp = Place::Gpr(Gpr::Ebp);
     let esp = Place::Gpr(Gpr::Esp);
-    let slots: BTreeSet<i32> = conts.iter().map(|c| c.kind.esp_slot()).collect();
+    let slots: BTreeSet<i32> = conts.iter().filter_map(|c| c.kind.esp_slot()).collect();
     let mut at: Option<(usize, usize)> = None;
     'find: for (b, blk) in func.blocks.iter().enumerate() {
         for (j, ins) in blk.insts.iter().enumerate() {
@@ -406,7 +456,7 @@ fn add_resume(func: &mut Func, conts: &[crate::ehcont::Cont], bidx: &HashMap<u32
     let mut targets = vec![next];
     for c in &targets_ok {
         let ri = func.blocks.len() as u32;
-        let ld = Op::Ld { ty: Ty::I32, d: esp, m: Mem::base_disp(ebp, c.kind.esp_slot()) };
+        let ld = Op::Ld { ty: Ty::I32, d: esp, m: Mem::base_disp(ebp, c.kind.esp_slot().unwrap_or(0)) };
         func.blocks.push(Block { addr: 0, insts: vec![Inst { addr: c.addr, op: ld }], term: Term::Jmp(bidx[&c.addr]), term_addr: c.addr });
         targets.push(ri);
     }

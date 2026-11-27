@@ -136,7 +136,7 @@ void MtlDevice::draw_clear_quad(DWORD flags, D3DCOLOR color, float z, DWORD sten
         k.write_mask[i] = wantC ? 0xF : 0;
     }
     bool has_stencil = false;
-    if (ds_) {
+    if (enc_has_ds_ && ds_) {
         k.depth_fmt = (uint16_t)ds_->td->tex.pixelFormat;
         if (ds_->td->fi->stencil) { k.stencil_fmt = k.depth_fmt; has_stencil = true; }
     }
@@ -152,7 +152,7 @@ void MtlDevice::draw_clear_quad(DWORD flags, D3DCOLOR color, float z, DWORD sten
         sd.readMask = 0xFF; sd.writeMask = 0xFF;
         dd.frontFaceStencil = sd; dd.backFaceStencil = sd;
     }
-    if (ds_) [e setDepthStencilState:[mdev_ newDepthStencilStateWithDescriptor:dd]];
+    if (enc_has_ds_ && ds_) [e setDepthStencilState:[mdev_ newDepthStencilStateWithDescriptor:dd]];
     [e setStencilReferenceValue:stencil & 0xFF];
     [e setCullMode:MTLCullModeNone];
     [e setTriangleFillMode:MTLTriangleFillModeFill];
@@ -278,7 +278,7 @@ id<MTLRenderPipelineState> MtlDevice::get_pso(const PsoKey &k, ShaderCommon &vs,
 
 id<MTLDepthStencilState> MtlDevice::get_dss() {
     const uint32_t *rs = st_.rs;
-    MtlSurface *dsurf = ds_.get();
+    MtlSurface *dsurf = enc_has_ds_ ? ds_.get() : nullptr;
     const bool has_depth = dsurf != nullptr;
     const bool has_stencil = dsurf && dsurf->td->fi->stencil;
     uint64_t key = 0xD55D0000ull;
@@ -399,7 +399,15 @@ void MtlDevice::apply_textures(ShaderCommon &sh, bool vertex) {
             t = td->sampling_texture(st_.ss[slot][D3DSAMP_SRGBTEXTURE] != 0);
             td->last_use = serial_;
         } else t = dummy_tex_[sm.type > 2 ? 0 : sm.type];
-        id<MTLSamplerState> smp = type_ok ? get_sampler(slot, nullptr) : dummy_smp_;
+        id<MTLSamplerState> smp = dummy_smp_;
+        if (type_ok) {
+            const uint32_t sbit = 1u << slot;
+            if ((smp_dirty_mask_ & sbit) || !cur_smp_[slot]) {
+                cur_smp_[slot] = get_sampler(slot, nullptr);
+                smp_dirty_mask_ &= ~sbit;
+            }
+            smp = cur_smp_[slot];
+        }
         void **tb = vertex ? &ap_.tex_vs[sm.index & 3] : &ap_.tex_ps[sm.index & 15];
         void **sb = vertex ? &ap_.smp_vs[sm.index & 3] : &ap_.smp_ps[sm.index & 15];
         if (*tb != (__bridge void *)t) {
@@ -455,43 +463,56 @@ bool MtlDevice::prepare_draw(D3DPRIMITIVETYPE, bool) {
     }
 
     // ---- pipeline
-    PsoKey k;
-    k.vs = vs.sid;
-    k.ps = psp ? psp->sid : 0;
-    k.decl = decl->hash;
-    for (int s = 0; s < 16; s++) {
-        if (!decl->stream_min_stride[s]) continue;
-        const StreamBinding &b = st_.streams[s];
-        uint32_t stride = (s == 0 && up_.vactive) ? up_.vstride : b.stride;
-        k.strides[s] = stride ? stride : decl->stream_min_stride[s];
-        if (b.freq & D3DSTREAMSOURCE_INSTANCEDATA) k.stream_step[s] = std::max<uint32_t>(1, b.freq & 0x3FFFFFFF);
+    id<MTLRenderPipelineState> pso = nil;
+    if (!pso_dirty_ && !up_.vactive && cur_pso_) {
+        pso = cur_pso_;
+    } else {
+        PsoKey k;
+        k.vs = vs.sid;
+        k.ps = psp ? psp->sid : 0;
+        k.decl = decl->hash;
+        for (int s = 0; s < 16; s++) {
+            if (!decl->stream_min_stride[s]) continue;
+            const StreamBinding &b = st_.streams[s];
+            uint32_t stride = (s == 0 && up_.vactive) ? up_.vstride : b.stride;
+            k.strides[s] = stride ? stride : decl->stream_min_stride[s];
+            if (b.freq & D3DSTREAMSOURCE_INSTANCEDATA) k.stream_step[s] = std::max<uint32_t>(1, b.freq & 0x3FFFFFFF);
+        }
+        for (int i = 0; i < 4; i++) {
+            if (!rt_[i]) continue;
+            k.color_fmt[i] = (uint16_t)rt_[i]->td->render_texture(srgb).pixelFormat;
+            k.write_mask[i] = (uint8_t)(st_.rs[i == 0 ? D3DRS_COLORWRITEENABLE : D3DRS_COLORWRITEENABLE1 + (i - 1)] & 0xF);
+        }
+        if (enc_has_ds_ && ds_) {
+            k.depth_fmt = (uint16_t)ds_->td->tex.pixelFormat;
+            if (ds_->td->fi->stencil) k.stencil_fmt = k.depth_fmt;
+        }
+        if (st_.rs[D3DRS_ALPHABLENDENABLE]) {
+            k.blend_enable = 0xF;
+            DWORD sb = st_.rs[D3DRS_SRCBLEND], db = st_.rs[D3DRS_DESTBLEND];
+            if (sb == D3DBLEND_BOTHSRCALPHA) { sb = D3DBLEND_SRCALPHA; db = D3DBLEND_INVSRCALPHA; }
+            else if (sb == D3DBLEND_BOTHINVSRCALPHA) { sb = D3DBLEND_INVSRCALPHA; db = D3DBLEND_SRCALPHA; }
+            k.src_rgb = (uint8_t)sb; k.dst_rgb = (uint8_t)db; k.op_rgb = (uint8_t)st_.rs[D3DRS_BLENDOP];
+            if (st_.rs[D3DRS_SEPARATEALPHABLENDENABLE]) {
+                k.src_a = (uint8_t)st_.rs[D3DRS_SRCBLENDALPHA]; k.dst_a = (uint8_t)st_.rs[D3DRS_DESTBLENDALPHA]; k.op_a = (uint8_t)st_.rs[D3DRS_BLENDOPALPHA];
+            } else { k.src_a = k.src_rgb; k.dst_a = k.dst_rgb; k.op_a = k.op_rgb; }
+        }
+        bool ok = false;
+        pso = get_pso(k, vs, psp, decl, &ok);
+        if (!ok) return false;
+        if (!up_.vactive) {
+            cur_pso_ = pso;
+            pso_dirty_ = false;
+        }
     }
-    for (int i = 0; i < 4; i++) {
-        if (!rt_[i]) continue;
-        k.color_fmt[i] = (uint16_t)rt_[i]->td->render_texture(srgb).pixelFormat;
-        k.write_mask[i] = (uint8_t)(st_.rs[i == 0 ? D3DRS_COLORWRITEENABLE : D3DRS_COLORWRITEENABLE1 + (i - 1)] & 0xF);
-    }
-    if (ds_) {
-        k.depth_fmt = (uint16_t)ds_->td->tex.pixelFormat;
-        if (ds_->td->fi->stencil) k.stencil_fmt = k.depth_fmt;
-    }
-    if (st_.rs[D3DRS_ALPHABLENDENABLE]) {
-        k.blend_enable = 0xF;
-        DWORD sb = st_.rs[D3DRS_SRCBLEND], db = st_.rs[D3DRS_DESTBLEND];
-        if (sb == D3DBLEND_BOTHSRCALPHA) { sb = D3DBLEND_SRCALPHA; db = D3DBLEND_INVSRCALPHA; }
-        else if (sb == D3DBLEND_BOTHINVSRCALPHA) { sb = D3DBLEND_INVSRCALPHA; db = D3DBLEND_SRCALPHA; }
-        k.src_rgb = (uint8_t)sb; k.dst_rgb = (uint8_t)db; k.op_rgb = (uint8_t)st_.rs[D3DRS_BLENDOP];
-        if (st_.rs[D3DRS_SEPARATEALPHABLENDENABLE]) {
-            k.src_a = (uint8_t)st_.rs[D3DRS_SRCBLENDALPHA]; k.dst_a = (uint8_t)st_.rs[D3DRS_DESTBLENDALPHA]; k.op_a = (uint8_t)st_.rs[D3DRS_BLENDOPALPHA];
-        } else { k.src_a = k.src_rgb; k.dst_a = k.dst_rgb; k.op_a = k.op_rgb; }
-    }
-    bool ok = false;
-    id<MTLRenderPipelineState> pso = get_pso(k, vs, psp, decl, &ok);
-    if (!ok) return false;
     if (ap_.pso != (__bridge void *)pso) { [e setRenderPipelineState:pso]; ap_.pso = (__bridge void *)pso; }
 
     // ---- depth / stencil / rasteriser
-    id<MTLDepthStencilState> dss = get_dss();
+    if (dss_dirty_ || !cur_dss_) {
+        cur_dss_ = get_dss();
+        dss_dirty_ = false;
+    }
+    id<MTLDepthStencilState> dss = cur_dss_;
     if (ap_.dss != (__bridge void *)dss) { [e setDepthStencilState:dss]; ap_.dss = (__bridge void *)dss; }
     const uint32_t sref = st_.rs[D3DRS_STENCILREF] & 0xFF;
     if (ap_.stencil_ref != sref) { [e setStencilReferenceValue:sref]; ap_.stencil_ref = sref; }
@@ -544,14 +565,7 @@ bool MtlDevice::prepare_draw(D3DPRIMITIVETYPE, bool) {
         extra[3] = 0;
         if (memcmp(extra, ap_.ps_extra, 16) != 0) { [e setFragmentBytes:extra length:16 atIndex:1]; memcpy(ap_.ps_extra, extra, 16); }
     }
-    // ---- vertex streams
-    bool needs_default = false;
-    for (const ShaderAttr &in : vs.x.inputs) {
-        bool found = false;
-        for (const D3DVERTEXELEMENT9 &el : decl->elems) if (el.Usage == in.usage && el.UsageIndex == in.index && vertex_format(el.Type) != MTLVertexFormatInvalid) found = true;
-        if (!found) needs_default = true;
-    }
-    if (needs_default && !ap_.default_attr) { [e setVertexBuffer:default_attr_buf_ offset:0 atIndex:30]; ap_.default_attr = true; }
+    // ---- vertex streams (default_attr_buf_ is bound once per render pass in render_enc)
     for (int s = 0; s < 16; s++) {
         if (!decl->stream_min_stride[s]) continue;
         id<MTLBuffer> buf = nil;

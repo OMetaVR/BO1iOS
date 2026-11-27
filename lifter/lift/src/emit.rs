@@ -23,6 +23,23 @@ pub struct Sig {
     pub noreturn: bool,
     /// reads ecx at entry (thiscall-like)
     pub ecx_in: bool,
+    /// vector registers (xmm0-7, mm0-7 as bits 0..15) whose low / upper lanes are read before write
+    pub vr_in_lo: u16,
+    pub vr_in_hi: u16,
+    /// vector registers whose low / upper lanes are demanded by callers after return
+    pub vr_out_lo: u16,
+    pub vr_out_hi: u16,
+    /// vector registers this function or any callee may write
+    pub vr_written: u16,
+}
+
+impl Sig {
+    pub fn vr_in(&self) -> u16 {
+        self.vr_in_lo | self.vr_in_hi
+    }
+    pub fn vr_out(&self) -> u16 {
+        self.vr_out_lo | self.vr_out_hi
+    }
 }
 
 pub trait Callees {
@@ -39,6 +56,15 @@ pub fn gname(addr: u32) -> String {
 }
 
 pub const EXT_ORDER: [Gpr; 4] = [Gpr::Ebx, Gpr::Esi, Gpr::Edi, Gpr::Ebp];
+
+/// bit of a vector register place in the xmm0-7 / mm0-7 (8-15) mask
+pub fn vr_bit(p: &Place) -> u16 {
+    match p {
+        Place::Xmm(k) => 1u16 << (*k as u32),
+        Place::Mm(k) => 1u16 << (8 + *k as u32),
+        _ => 0,
+    }
+}
 
 pub fn ext_bit(g: Gpr) -> u8 {
     match g {
@@ -72,6 +98,13 @@ pub struct Emitter<'a> {
     pub need_esp0: bool,
     pub gpr_used: [bool; 8],
     pub xmm_used: [bool; 8],
+    /// vector registers (xmm0-7, mm0-7 as 8-15) this function reads or writes / writes
+    pub vr_mask: u16,
+    pub vr_def: u16,
+    /// vector registers that must be loaded from GuestThread at function entry (vr_arg + any vr_out not overwritten on all paths)
+    pub vr_entry_load: u16,
+    /// vector registers live immediately after each `Op::Call` at `(blk, idx)`
+    pub vr_live_after: HashMap<(u32, u32), u16>,
     pub fp_slots: u8,
     pub uses_fsw: bool,
     pub block_target: Vec<bool>,
@@ -112,6 +145,10 @@ impl<'a> Emitter<'a> {
             need_esp0: false,
             gpr_used: [false; 8],
             xmm_used: [false; 8],
+            vr_mask: 0,
+            vr_def: 0,
+            vr_entry_load: 0,
+            vr_live_after: HashMap::new(),
             fp_slots: 0,
             uses_fsw: false,
             block_target: vec![false; f.blocks.len()],
@@ -298,6 +335,19 @@ impl<'a> Emitter<'a> {
                     }
                 }
             }
+        }
+        for b in &f.blocks {
+            for ins in &b.insts {
+                let mut m = 0u16;
+                ins.op.visit_uses(&mut |p| m |= vr_bit(&p));
+                let mut d = 0u16;
+                ins.op.visit_defs(&mut |p| d |= vr_bit(&p));
+                self.vr_mask |= m | d;
+                self.vr_def |= d;
+            }
+        }
+        if (self.vr_entry_load & self.vr_mask) != 0 {
+            self.uses_gt = true;
         }
         if self.uses_teb {
             self.uses_gt = true;
@@ -707,18 +757,20 @@ impl<'a> Emitter<'a> {
             Op::GetDf { d } => {
                 self.assign(d, Ty::I32, "df");
             }
-            Op::Call { target, ret_addr } => self.emit_call(target, *ret_addr),
+            Op::Call { target, ret_addr } => self.emit_call(key, target, *ret_addr),
             Op::Str { .. } => self.emit_str(op),
             Op::Misc(m) => self.emit_misc(m),
             Op::ResumeSetup { d, conts } => {
                 // _setjmp must be called in this frame; a resume (runtime guest_resume) longjmps back here with resume_target set
                 self.uses_pad = true;
                 let dn = self.place(d);
-                let mut s = format!("if (__builtin_expect(lx_setjmp(pad_.jb), 0)) {{ ebp = gt->resume_ebp; switch (gt->resume_target) {{");
+                // vector registers are GuestThread state; the frame's copies are indeterminate after the host longjmp
+                let vr: String = (0..16).filter(|k| self.vr_mask & (1 << k) != 0).map(|k| format!(" __builtin_memcpy(&xmm{k}, gt->xmm[{k}], 16);")).collect();
+                let mut s = format!("if (__builtin_expect(lx_setjmp(pad_.jb), 0)) {{ ebp = gt->resume_ebp;{vr} switch (gt->resume_target) {{");
                 for (i, c) in conts.iter().enumerate() {
                     let _ = write!(s, " case {c:#x}u: {dn} = {}u; break;", i + 1);
                 }
-                let _ = write!(s, " default: {dn} = {}u; break; }} }} else {{ guest_pad_push(&pad_, ebp); {dn} = 0u; }}", conts.len() + 1);
+                let _ = write!(s, " default: {dn} = {}u; break; }} }} else {{ if (!pad_.pushed) guest_pad_push(&pad_, ebp); {dn} = 0u; }}", conts.len() + 1);
                 self.line(&s);
             }
             Op::Trap { why } => {

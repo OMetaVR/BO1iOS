@@ -23,6 +23,7 @@ enum D3d9Kind { K_Unknown, K_D3D9, K_Device, K_SwapChain, K_Surface, K_Volume, K
 // zero 2D scale.
 extern bool g_d3d9_trace_on, g_d3d9_watch;
 void d3d9_trace(const char *what, uint32_t esp, int nargs);
+void d3d9_maybe_dump_shader(const DWORD *tokens);
 void d3d9_debug_hook();
 #define D3D9_TRACE(what, nargs) do { if (__builtin_expect(g_d3d9_trace_on | g_d3d9_watch, 0)) d3d9_trace(what, esp, nargs); } while (0)
 

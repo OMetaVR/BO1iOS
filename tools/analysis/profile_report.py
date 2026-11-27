@@ -20,7 +20,7 @@ def load_symbols(binary):
             continue
         addrs.append(int(parts[0], 16))
         names.append(parts[2])
-    macho = any(n.startswith('_') for n in names[:200])
+    macho = bool(addrs) and addrs[0] >= 0x100000000
     return addrs, names, (0x100000000 if macho else 0)
 
 

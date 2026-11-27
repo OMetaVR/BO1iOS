@@ -235,6 +235,22 @@ uint32_t k32_ReadFile(uint32_t h, uint32_t buf, uint32_t n, uint32_t pread_, uin
     set_last_error(0);
     return 1;
 }
+uint32_t k32_ReadFileEx(uint32_t h, uint32_t buf, uint32_t n, uint32_t ov, uint32_t cb) {
+    auto f = file_of(h);
+    if (!f || f->is_dir) { set_last_error(ERR_INVALID_HANDLE); return 0; }
+    if (!ov) { set_last_error(ERR_INVALID_PARAMETER); return 0; }
+    uint64_t off = (uint64_t)rd32(ov + 8) | ((uint64_t)rd32(ov + 12) << 32);
+    ssize_t got = pread(f->fd, guest_base + buf, n, (off_t)off);
+    if (got < 0) { set_last_error(errno_to_win(errno)); return 0; }
+    g_read_bytes.fetch_add((uint64_t)got, std::memory_order_relaxed);
+    f->pos = off + (uint64_t)got;
+    uint32_t err = (got == 0 && n) ? ERR_HANDLE_EOF : 0;
+    wr32(ov + 0, err ? 0xC0000011u : 0u);
+    wr32(ov + 4, (uint32_t)got);
+    apc_queue_io(cb, err, (uint32_t)got, ov);
+    set_last_error(0);
+    return 1;
+}
 uint32_t k32_WriteFile(uint32_t h, uint32_t buf, uint32_t n, uint32_t pwritten, uint32_t ov) {
     auto f = file_of(h);
     if (!f || f->is_dir) { set_last_error(ERR_INVALID_HANDLE); return 0; }
@@ -750,7 +766,7 @@ uint32_t k32_GetSystemWow64DirectoryW(uint32_t buf, uint32_t len) { return get_d
 uint32_t k32_SearchPathW(uint32_t path, uint32_t file, uint32_t ext, uint32_t len, uint32_t buf, uint32_t fp) {
     std::string f = read_wstr_utf8(file);
     if (ext && f.find('.') == std::string::npos) f += read_wstr_utf8(ext);
-    std::string dirs = path ? read_wstr_utf8(path) : (vfs_game_dir() + "\\Binaries\\Win32");
+    std::string dirs = path ? read_wstr_utf8(path) : vfs_game_dir();
     size_t pos = 0;
     while (pos <= dirs.size()) {
         size_t e = dirs.find(';', pos);
@@ -807,6 +823,19 @@ uint32_t k32_CreateFileMappingA(uint32_t hf, uint32_t, uint32_t prot, uint32_t h
 uint32_t k32_CreateFileMappingW(uint32_t hf, uint32_t, uint32_t prot, uint32_t hi, uint32_t lo, uint32_t name) {
     return create_mapping(hf, prot, hi, lo, name ? lower_utf8(read_wstr_utf8(name)) : "");
 }
+uint32_t open_mapping(const std::string &name) {
+    if (name.empty()) { set_last_error(ERR_INVALID_PARAMETER); return 0; }
+    KObject *existing = named_lookup(KType::Mapping, name);
+    if (!existing) { set_last_error(ERR_FILE_NOT_FOUND); return 0; }
+    set_last_error(0);
+    return handle_alloc(existing);
+}
+uint32_t k32_OpenFileMappingA(uint32_t, uint32_t, uint32_t name) {
+    return open_mapping(name ? lower_utf8(read_astr_utf8(name)) : "");
+}
+uint32_t k32_OpenFileMappingW(uint32_t, uint32_t, uint32_t name) {
+    return open_mapping(name ? lower_utf8(read_wstr_utf8(name)) : "");
+}
 uint32_t map_view(uint32_t h, uint32_t access, uint32_t offhi, uint32_t offlo, uint32_t bytes, uint32_t hint) {
     auto m = handle_ref<KMapping>(h, KType::Mapping);
     if (!m) { set_last_error(ERR_INVALID_HANDLE); return 0; }
@@ -838,6 +867,7 @@ uint64_t file_read_bytes_total() { return g_read_bytes.load(std::memory_order_re
 HLE("kernel32.dll", "CreateFileW", Stdcall, k32_CreateFileW);
 HLE("kernel32.dll", "CreateFileA", Stdcall, k32_CreateFileA);
 HLE("kernel32.dll", "ReadFile", Stdcall, k32_ReadFile);
+HLE("kernel32.dll", "ReadFileEx", Stdcall, k32_ReadFileEx);
 HLE("kernel32.dll", "WriteFile", Stdcall, k32_WriteFile);
 HLE("kernel32.dll", "GetOverlappedResult", Stdcall, k32_GetOverlappedResult);
 HLE("kernel32.dll", "CancelIo", Stdcall, k32_CancelIo);
@@ -908,6 +938,8 @@ HLE("kernel32.dll", "GetSystemWow64DirectoryW", Stdcall, k32_GetSystemWow64Direc
 HLE("kernel32.dll", "SearchPathW", Stdcall, k32_SearchPathW);
 HLE("kernel32.dll", "CreateFileMappingA", Stdcall, k32_CreateFileMappingA);
 HLE("kernel32.dll", "CreateFileMappingW", Stdcall, k32_CreateFileMappingW);
+HLE("kernel32.dll", "OpenFileMappingA", Stdcall, k32_OpenFileMappingA);
+HLE("kernel32.dll", "OpenFileMappingW", Stdcall, k32_OpenFileMappingW);
 HLE("kernel32.dll", "MapViewOfFile", Stdcall, k32_MapViewOfFile);
 HLE("kernel32.dll", "MapViewOfFileEx", Stdcall, k32_MapViewOfFileEx);
 HLE("kernel32.dll", "UnmapViewOfFile", Stdcall, k32_UnmapViewOfFile);

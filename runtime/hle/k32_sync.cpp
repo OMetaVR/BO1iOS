@@ -5,8 +5,30 @@
 #include "dish/thread.h"
 #include "dish/util.h"
 #include <cstring>
+#include <deque>
 
 namespace dish {
+
+namespace {
+struct IoApc {
+    uint32_t routine, err, bytes, ov;
+};
+thread_local std::deque<IoApc> tl_apcs;
+}  // namespace
+
+void apc_queue_io(uint32_t routine, uint32_t err, uint32_t bytes, uint32_t overlapped) {
+    if (routine) tl_apcs.push_back({routine, err, bytes, overlapped});
+}
+
+bool apc_drain(uint32_t esp) {
+    if (tl_apcs.empty()) return false;
+    while (!tl_apcs.empty()) {
+        IoApc a = tl_apcs.front();
+        tl_apcs.pop_front();
+        guest_invoke_from(esp, a.routine, Conv::Stdcall, a.err, a.bytes, a.ov);
+    }
+    return true;
+}
 
 KProcess *kprocess() {
     static KProcess *p = [] { auto *k = new KProcess(); return k; }();
@@ -141,7 +163,10 @@ uint32_t wait_one(uint32_t h, uint32_t ms) {
     return r;
 }
 uint32_t k32_WaitForSingleObject(uint32_t h, uint32_t ms) { return wait_one(h, ms); }
-uint32_t k32_WaitForSingleObjectEx(uint32_t h, uint32_t ms, uint32_t) { return wait_one(h, ms); }
+uint32_t k32_WaitForSingleObjectEx(const HleCtx &c, uint32_t h, uint32_t ms, uint32_t alertable) {
+    if (alertable && apc_drain(c.esp)) return WAIT_IO_COMPLETION;
+    return wait_one(h, ms);
+}
 uint32_t wait_many(uint32_t n, uint32_t harr, uint32_t all, uint32_t ms) {
     if (n == 0 || n > 64) { set_last_error(ERR_INVALID_PARAMETER); return WAIT_FAILED; }
     KObject *objs[64];
@@ -160,18 +185,27 @@ out:
     return r;
 }
 uint32_t k32_WaitForMultipleObjects(uint32_t n, uint32_t h, uint32_t all, uint32_t ms) { return wait_many(n, h, all, ms); }
-uint32_t k32_WaitForMultipleObjectsEx(uint32_t n, uint32_t h, uint32_t all, uint32_t ms, uint32_t) { return wait_many(n, h, all, ms); }
-uint32_t k32_SignalObjectAndWait(uint32_t sig, uint32_t wait, uint32_t ms, uint32_t) {
+uint32_t k32_WaitForMultipleObjectsEx(const HleCtx &c, uint32_t n, uint32_t h, uint32_t all, uint32_t ms, uint32_t alertable) {
+    if (alertable && apc_drain(c.esp)) return WAIT_IO_COMPLETION;
+    return wait_many(n, h, all, ms);
+}
+uint32_t k32_SignalObjectAndWait(const HleCtx &c, uint32_t sig, uint32_t wait, uint32_t ms, uint32_t alertable) {
     KObject *o = kobj_resolve(sig);
     if (!o) { set_last_error(ERR_INVALID_HANDLE); return WAIT_FAILED; }
     if (o->type == KType::Event) event_set(static_cast<KEvent *>(o));
     else if (o->type == KType::Mutex) mutex_release(static_cast<KMutex *>(o), cur_tid());
     else if (o->type == KType::Semaphore) semaphore_release(static_cast<KSemaphore *>(o), 1, nullptr);
     o->release();
+    if (alertable && apc_drain(c.esp)) return WAIT_IO_COMPLETION;
     return wait_one(wait, ms);
 }
 void k32_Sleep(uint32_t ms) { sleep_ms(ms); }
-uint32_t k32_SleepEx(uint32_t ms, uint32_t) { sleep_ms(ms); return 0; }
+uint32_t k32_SleepEx(const HleCtx &c, uint32_t ms, uint32_t alertable) {
+    if (alertable && apc_drain(c.esp)) return WAIT_IO_COMPLETION;
+    sleep_ms(ms);
+    if (alertable && apc_drain(c.esp)) return WAIT_IO_COMPLETION;
+    return 0;
+}
 uint32_t k32_SwitchToThread() { sleep_ms(0); return 1; }
 
 uint32_t k32_CloseHandle(uint32_t h) {

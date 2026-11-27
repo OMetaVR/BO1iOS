@@ -180,7 +180,7 @@ void vfs_init() {
             if (p.size() <= 2) break;
         }
     }
-    g_cwd = c.guest_game_dir + "\\Binaries\\Win32";
+    g_cwd = c.guest_game_dir;
 }
 
 std::string vfs_getcwd() {

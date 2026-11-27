@@ -23,14 +23,14 @@ TEST(offline_steam_signed_out_null_objects) {
     CHECK_EQ(c.pop(), 4u);
     CHECK_EQ(c.edx(), 0u);
     uint32_t user = t::hle("steam_api.dll", "SteamUser", {}).eax();
-    CHECK_EQ(vcall(user, 1, {}).eax() & 0xFF, 0u);                           // BLoggedOn
+    CHECK_EQ(vcall(user, 1, {}).eax() & 0xFF, 1u);                           // BLoggedOn (offline local session)
     uint32_t id = t::galloc(8);
     wr32(id, 0xDEADBEEF); wr32(id + 4, 0xDEADBEEF);
     c = vcall(user, 2, {id});                                                // CSteamID GetSteamID(): hidden result pointer
     CHECK_EQ(c.eax(), id);
     CHECK_EQ(c.pop(), 4u);
-    CHECK_EQ(rd32(id), 0u);
-    CHECK_EQ(rd32(id + 4), 0u);
+    CHECK_EQ(rd32(id), 0x00000001u);
+    CHECK_EQ(rd32(id + 4), 0x01100001u);
     uint32_t friends = t::hle("steam_api.dll", "SteamFriends", {}).eax();
     c = vcall(friends, 22, {t::gstr("chat"), 1, 2});                         // ActivateGameOverlayToUser(const char *, CSteamID)
     CHECK_EQ(c.pop(), 12u);

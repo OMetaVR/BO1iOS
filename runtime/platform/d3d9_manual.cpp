@@ -43,17 +43,21 @@ struct LockRec {
 };
 std::mutex g_lock_mu;
 std::vector<LockRec> g_locks_active;
+std::atomic<uint32_t> g_locks_active_count{0};
 
 void add_lock(const LockRec &r) {
     std::lock_guard<std::mutex> lk(g_lock_mu);
     g_locks_active.push_back(r);
+    g_locks_active_count.fetch_add(1, std::memory_order_release);
 }
 bool take_lock(void *key, uint32_t sub, LockRec *out) {
+    if (g_locks_active_count.load(std::memory_order_acquire) == 0) return false;
     std::lock_guard<std::mutex> lk(g_lock_mu);
     for (size_t i = g_locks_active.size(); i-- > 0;)
         if (g_locks_active[i].key == key && g_locks_active[i].sub == sub) {
             *out = g_locks_active[i];
             g_locks_active.erase(g_locks_active.begin() + (long)i);
+            g_locks_active_count.fetch_sub(1, std::memory_order_release);
             return true;
         }
     return false;
@@ -95,11 +99,17 @@ bool rect_dims(uint32_t grect, uint32_t full_w, uint32_t full_h, uint32_t *w, ui
 }
 
 // Finish a lock: allocate staging, mirror the host memory, record, and hand the guest the staging address.
-uint32_t begin_lock(void *key, uint32_t sub, uint8_t *host_ptr, uint32_t extent, uint32_t flags) {
+uint32_t begin_lock(void *key, uint32_t sub, uint8_t *host_ptr, uint32_t extent, uint32_t flags, bool write_only_full = false) {
+    // Zero-copy fast path: if the backend's buffer already lives inside the guest 4 GiB space, hand it back directly.
+    if (host_ptr >= guest_base && (uintptr_t)(host_ptr - guest_base) < 0x100000000ull) {
+        g_locks++;
+        return (uint32_t)(host_ptr - guest_base);
+    }
     uint32_t cap = 1u << size_class(extent ? extent : 1);
     uint32_t g = d3d9_stage_alloc(cap);
     if (!g) return 0;
-    if (!(flags & D3DLOCK_DISCARD) && extent) { memcpy(guest_base + g, host_ptr, extent); g_in += extent; }
+    const bool skip_in = (flags & D3DLOCK_DISCARD) != 0 || (write_only_full && !(flags & D3DLOCK_READONLY));
+    if (!skip_in && extent) { memcpy(guest_base + g, host_ptr, extent); g_in += extent; }
     g_locks++;
     add_lock({key, sub, g, cap, extent, host_ptr, flags});
     return g;
@@ -432,6 +442,28 @@ void d3d9_trace(const char *what, uint32_t esp, int nargs) {
         }
     }
 }
+void d3d9_maybe_dump_shader(const DWORD *tokens) {
+    static const char *dir = getenv("DISH_D3D9_DUMP_SHADERS");
+    if (__builtin_expect(!dir || !tokens, 1)) return;
+    uint32_t ver = tokens[0], type = ver >> 16;
+    if (type != 0xFFFE && type != 0xFFFF) return;
+    bool sm2plus = ((ver >> 8) & 0xFF) >= 2;
+    size_t i = 1;
+    while (i < 65536) {
+        uint32_t t = tokens[i];
+        if ((t & 0xFFFF) == 0xFFFE) { i += 1 + ((t >> 16) & 0x7FFF); continue; }
+        if (t == 0x0000FFFFu) { i++; break; }
+        i += sm2plus ? (1 + ((t >> 24) & 0xF)) : 1;
+    }
+    if (i < 2 || i >= 65536) return;
+    uint64_t h = 14695981039346656037ull;
+    const uint8_t *b = reinterpret_cast<const uint8_t *>(tokens);
+    for (size_t k = 0; k < i * 4; k++) { h ^= b[k]; h *= 1099511628211ull; }
+    char path[512];
+    snprintf(path, sizeof path, "%s/%cs_%016llx.dxbc", dir, type == 0xFFFF ? 'p' : 'v', (unsigned long long)h);
+    if (FILE *f = fopen(path, "wb")) { fwrite(tokens, 4, i, f); fclose(f); }
+}
+
 void frame_debug(IDirect3DDevice9 *dev) {
     watchdog_note_progress();
     static const long trace_frame = getenv("DISH_D3D9_TRACE_FRAME") ? atol(getenv("DISH_D3D9_TRACE_FRAME")) : -1;
@@ -439,7 +471,7 @@ void frame_debug(IDirect3DDevice9 *dev) {
     static const char *dir = getenv("DISH_FRAME_DUMP");
     static const double every = getenv("DISH_FRAME_DUMP_EVERY") ? atof(getenv("DISH_FRAME_DUMP_EVERY")) : 5.0;
     static Clock::time_point last_log = Clock::now(), last_dump = Clock::now();
-    static uint64_t frames = 0, frames_at_log = 0;
+    static uint64_t frames = 0, frames_at_log = 0, locks_at_log = 0, in_at_log = 0, out_at_log = 0;
     static int dumps = 0;
     frames++;
     g_d3d9_trace_on = (long)frames == trace_frame;
@@ -448,11 +480,19 @@ void frame_debug(IDirect3DDevice9 *dev) {
     double since_log = std::chrono::duration<double>(now - last_log).count();
     if (since_log >= 5.0) {
         MemStats ms = memacct_query();
-        LOGI(LC_GFX, "d3d9: %llu frames presented, %.1f fps; guest commit %llu MiB, footprint %llu MiB, gpu %llu MiB", (unsigned long long)frames,
-             (frames - frames_at_log) / since_log, (unsigned long long)(ms.guest_committed >> 20), (unsigned long long)(ms.footprint >> 20),
+        uint64_t cur_locks = g_locks.load(), cur_in = g_in.load(), cur_out = g_out.load();
+        LOGI(LC_GFX, "d3d9: %llu frames presented, %.1f fps; locks %llu (in %.1f MB/s, out %.1f MB/s); guest commit %llu MiB, footprint %llu MiB, gpu %llu MiB",
+             (unsigned long long)frames, (frames - frames_at_log) / since_log,
+             (unsigned long long)(cur_locks - locks_at_log),
+             (double)(cur_in - in_at_log) / (1048576.0 * since_log),
+             (double)(cur_out - out_at_log) / (1048576.0 * since_log),
+             (unsigned long long)(ms.guest_committed >> 20), (unsigned long long)(ms.footprint >> 20),
              (unsigned long long)(ms.gpu_reported >> 20));
         last_log = now;
         frames_at_log = frames;
+        locks_at_log = cur_locks;
+        in_at_log = cur_in;
+        out_at_log = cur_out;
     }
     if (dir && std::chrono::duration<double>(now - last_dump).count() >= every) {
         last_dump = now;
@@ -484,13 +524,11 @@ GuestRet m_IDirect3DSwapChain9_Present(uint32_t esp, uint32_t, uint32_t, uint32_
     const RGNDATA *a4 = (const RGNDATA *)(A(4) ? guest_base + A(4) : nullptr);
     DWORD a5 = (DWORD)A(5);
     uint32_t r = 0;
-    try { r = (uint32_t)self->Present(a1, a2, a3, a4, a5); } catch (...) { return d3d9_exception("IDirect3DSwapChain9::Present", 24); }
-    if (lifecycle_paused()) {
-        IDirect3DDevice9 *dev = nullptr;
-        if (SUCCEEDED(self->GetDevice(&dev)) && dev) { lifecycle_park(drain_gpu, dev); dev->Release(); }
-    } else {
-        lifecycle_park(nullptr, nullptr);
-    }
+    IDirect3DDevice9 *dev = nullptr;
+    if (SUCCEEDED(self->GetDevice(&dev)) && dev) frame_debug(dev);
+    try { r = (uint32_t)self->Present(a1, a2, a3, a4, a5); } catch (...) { if (dev) dev->Release(); return d3d9_exception("IDirect3DSwapChain9::Present", 24); }
+    lifecycle_park(dev ? drain_gpu : nullptr, dev);
+    if (dev) dev->Release();
     return guest_ret(r, 0, 24);
 }
 
@@ -715,7 +753,8 @@ static GuestRet lock_buffer(uint32_t esp, const char *what) {
     void *p = nullptr;
     hr = b->Lock(off, size, &p, flags);
     if (FAILED(hr)) { wr32(gp, 0); return guest_ret((uint32_t)hr, 0, 20); }
-    uint32_t g = begin_lock(b, 0, static_cast<uint8_t *>(p), region, flags);
+    const bool write_only_full = (size != 0) && (((flags & D3DLOCK_NOOVERWRITE) != 0) || ((d.Usage & D3DUSAGE_WRITEONLY) != 0));
+    uint32_t g = begin_lock(b, 0, static_cast<uint8_t *>(p), region, flags, write_only_full);
     if (!g) { b->Unlock(); return guest_ret((uint32_t)D3DERR_OUTOFVIDEOMEMORY, 0, 20); }
     wr32(gp, g);
     return guest_ret(0, 0, 20);

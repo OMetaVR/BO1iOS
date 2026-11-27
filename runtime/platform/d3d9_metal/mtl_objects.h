@@ -36,11 +36,13 @@ struct PrivateData {
 struct BufferCore {
     MtlDevice *dev = nullptr;
     id<MTLBuffer> buf = nil;
+    uint32_t guest_addr = 0;     // non-zero when backed directly in guest VM (zero-copy Lock/Unlock)
     uint32_t size = 0;
     DWORD usage = 0;
     D3DPOOL pool = D3DPOOL_DEFAULT;
     uint64_t last_use = 0;       // command-buffer serial of the latest GPU use
     bool locked = false;
+    bool use_guest_backing() const { return (usage & D3DUSAGE_DYNAMIC) != 0 || size >= 16384; }
     bool create(MtlDevice *d, uint32_t sz, DWORD u, D3DPOOL p);
     void destroy();
     HRESULT lock(uint32_t off, uint32_t len, void **pp, DWORD flags);

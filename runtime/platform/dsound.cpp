@@ -332,7 +332,9 @@ GuestRet dsb_GetFrequency(uint32_t esp, uint32_t, uint32_t, uint32_t) { Buffer *
 GuestRet dsb_GetStatus(uint32_t esp, uint32_t, uint32_t, uint32_t) {
     Buffer *b = B(esp);
     if (!b || !ARG(1)) return guest_ret(DSERR_INVALIDPARAM, 0, 8);
-    wr32(ARG(1), (b->playing ? DSBSTATUS_PLAYING : 0) | (b->playing && b->looping ? DSBSTATUS_LOOPING : 0) | 0x10 /*LOCSOFTWARE*/);
+    uint32_t st = (b->playing ? DSBSTATUS_PLAYING : 0) | (b->playing && b->looping ? DSBSTATUS_LOOPING : 0);
+    if (b->playing && (b->flags & 0x40000u /*DSBCAPS_LOCDEFER*/)) st |= 0x10u /*DSBSTATUS_LOCSOFTWARE*/;
+    wr32(ARG(1), st);
     return guest_ret(DS_OK, 0, 8);
 }
 GuestRet dsb_Initialize(uint32_t, uint32_t, uint32_t, uint32_t) { return guest_ret(0x88780082u, 0, 12); }   // DSERR_ALREADYINITIALIZED

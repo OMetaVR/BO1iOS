@@ -4,6 +4,7 @@
 #include "texcodec.h"
 #include "dish/lifecycle.h"
 #include "dish/vfs.h"
+#include "dish/vm.h"
 #include "dish/mainthread.h"
 #include <algorithm>
 #include <chrono>
@@ -105,7 +106,7 @@ bool MtlDevice::init(IDirect3D9 *parent, UINT adapter, D3DDEVTYPE type, HWND foc
     configure_layer();
     pp_ = *pp;
     frame_sem_ = dispatch_semaphore_create(3);
-    const size_t ring_size = 8u << 20;
+    const size_t ring_size = 12u << 20;
     for (FrameSlot &f : frames_) {
         f.ring = [mdev_ newBufferWithLength:ring_size options:MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined];
         f.vis = [mdev_ newBufferWithLength:4096 * 8 options:MTLResourceStorageModeShared];
@@ -136,6 +137,18 @@ bool MtlDevice::init(IDirect3D9 *parent, UINT adapter, D3DDEVTYPE type, HWND foc
         dummy_smp_ = [mdev_ newSamplerStateWithDescriptor:sd];
     }
     st_ = DeviceState();
+    {
+        std::lock_guard<std::mutex> lk(pool_mu_);
+        for (auto &kv : guest_buffer_pool_) {
+            for (auto &r : kv.second) {
+                r.buf = nil;
+                if (r.guest_addr) vm_free(r.guest_addr, 0, MEM_RELEASE);
+            }
+        }
+        guest_buffer_pool_.clear();
+        guest_pool_bytes_ = 0;
+        buffer_pool_.clear();
+    }
     if (!create_backbuffer()) return false;
     *pp = pp_;
     swapchain_ = new MtlSwapChain();
@@ -152,6 +165,18 @@ void MtlDevice::destroy() {
     backbuffer_.reset();
     auto_ds_.reset();
     st_ = DeviceState();
+    {
+        std::lock_guard<std::mutex> lk(pool_mu_);
+        for (auto &kv : guest_buffer_pool_) {
+            for (auto &r : kv.second) {
+                r.buf = nil;
+                if (r.guest_addr) vm_free(r.guest_addr, 0, MEM_RELEASE);
+            }
+        }
+        guest_buffer_pool_.clear();
+        guest_pool_bytes_ = 0;
+        buffer_pool_.clear();
+    }
     SDL_MetalView v = view_;
     view_ = nullptr;
     if (v) mainthread_call([v] { SDL_Metal_DestroyView(v); });
@@ -273,6 +298,72 @@ void MtlDevice::retire_buffer(id<MTLBuffer> b, uint64_t serial) {
     if (v.size() < 16) v.push_back({b, serial});
 }
 
+id<MTLBuffer> MtlDevice::acquire_guest_buffer(size_t size, uint32_t *guest_out) {
+    if (guest_out) *guest_out = 0;
+    const size_t pg = std::max<size_t>(vm_host_page_size(), 4096);
+    const size_t cls = (size + pg - 1) & ~(pg - 1);
+    if (cls == 0 || cls > (256u << 20)) return nil;
+    {
+        std::lock_guard<std::mutex> lk(pool_mu_);
+        auto it = guest_buffer_pool_.find(cls);
+        if (it != guest_buffer_pool_.end()) {
+            auto &v = it->second;
+            const uint64_t done = completed_.load(std::memory_order_acquire);
+            for (size_t i = 0; i < v.size(); i++) {
+                if (v[i].serial <= done) {
+                    id<MTLBuffer> b = v[i].buf;
+                    uint32_t g = v[i].guest_addr;
+                    v.erase(v.begin() + (long)i);
+                    guest_pool_bytes_ -= cls;
+                    if (guest_out) *guest_out = g;
+                    return b;
+                }
+            }
+        }
+    }
+    uint32_t g = vm_alloc(0, (uint32_t)cls, MEM_RESERVE | MEM_COMMIT | MEM_TOP_DOWN, PAGE_READWRITE);
+    if (!g) return nil;
+    id<MTLBuffer> b = [mdev_ newBufferWithBytesNoCopy:guest_base + g length:cls options:MTLResourceStorageModeShared deallocator:nil];
+    if (!b) {
+        vm_free(g, 0, MEM_RELEASE);
+        return nil;
+    }
+    if (guest_out) *guest_out = g;
+    return b;
+}
+
+void MtlDevice::retire_guest_buffer(id<MTLBuffer> b, uint32_t guest_addr, uint64_t serial) {
+    if (!b || !guest_addr) return;
+    const size_t cls = b.length;
+    const uint64_t done = completed_.load(std::memory_order_acquire);
+    constexpr size_t kMaxGuestPoolBytes = 16u << 20;
+    std::lock_guard<std::mutex> lk(pool_mu_);
+    // Sweep completed buffers if the pool is over budget.
+    if (guest_pool_bytes_ + cls > kMaxGuestPoolBytes) {
+        for (auto &kv : guest_buffer_pool_) {
+            auto &vec = kv.second;
+            for (size_t i = 0; i < vec.size();) {
+                if (vec[i].serial <= done && guest_pool_bytes_ + cls > kMaxGuestPoolBytes) {
+                    uint32_t g = vec[i].guest_addr;
+                    vec[i].buf = nil;
+                    vec.erase(vec.begin() + (long)i);
+                    guest_pool_bytes_ -= kv.first;
+                    vm_free(g, 0, MEM_RELEASE);
+                } else {
+                    i++;
+                }
+            }
+        }
+    }
+    if (serial <= done && (guest_pool_bytes_ + cls > kMaxGuestPoolBytes || guest_buffer_pool_[cls].size() >= 8)) {
+        b = nil;
+        vm_free(guest_addr, 0, MEM_RELEASE);
+        return;
+    }
+    guest_buffer_pool_[cls].push_back({b, guest_addr, serial});
+    guest_pool_bytes_ += cls;
+}
+
 // ---- command stream ------------------------------------------------------------------------------------------------------------------------
 void MtlDevice::begin_cmd() {
     if (cmd_) return;
@@ -380,7 +471,8 @@ void MtlDevice::flush_clear() {
 MTLRenderPassDescriptor *MtlDevice::make_pass(bool use_pending_clear) {
     const bool srgb = st_.rs[D3DRS_SRGBWRITEENABLE] != 0;
     MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
-    bool any = false;
+    bool any_color = false;
+    uint32_t min_w = UINT32_MAX, min_h = UINT32_MAX;
     for (int i = 0; i < 4; i++) {
         MtlSurface *s = rt_[i].get();
         if (!s || !s->td->tex) continue;
@@ -396,10 +488,15 @@ MTLRenderPassDescriptor *MtlDevice::make_pass(bool use_pending_clear) {
             ca.loadAction = MTLLoadActionLoad;
         }
         s->td->tex_written_by_gpu = true;
-        any = true;
+        min_w = std::min(min_w, s->width());
+        min_h = std::min(min_h, s->height());
+        any_color = true;
     }
+    bool any = any_color;
     MtlSurface *d = ds_.get();
-    if (d && d->td->tex) {
+    // Metal forbids a depth-stencil attachment smaller than the color attachments. When depth is larger than color
+    // (common in BO1 bloom/downsample passes), keep depth attached and clamp renderTargetWidth/Height to color dims.
+    if (d && d->td->tex && (!any_color || (d->width() >= min_w && d->height() >= min_h))) {
         const FormatInfo *fi = d->td->fi;
         MTLRenderPassDepthAttachmentDescriptor *da = rp.depthAttachment;
         da.texture = d->td->tex;
@@ -414,6 +511,10 @@ MTLRenderPassDescriptor *MtlDevice::make_pass(bool use_pending_clear) {
             sa.storeAction = MTLStoreActionStore;
             if (use_pending_clear && pend_.stencil) { sa.loadAction = MTLLoadActionClear; sa.clearStencil = pend_.s; }
             else sa.loadAction = MTLLoadActionLoad;
+        }
+        if (any_color && (d->width() > min_w || d->height() > min_h)) {
+            rp.renderTargetWidth = min_w;
+            rp.renderTargetHeight = min_h;
         }
         any = true;
     }
@@ -431,14 +532,21 @@ id<MTLRenderCommandEncoder> MtlDevice::render_enc() {
     if (pt_active_) pass_timing_attach(rp);
     enc_ = [cmd_ renderCommandEncoderWithDescriptor:rp];
     enc_srgb_ = st_.rs[D3DRS_SRGBWRITEENABLE] != 0;
+    const bool has_ds = rp.depthAttachment.texture != nil;
+    if (has_ds != enc_has_ds_) {
+        enc_has_ds_ = has_ds;
+        pso_dirty_ = true;
+        dss_dirty_ = true;
+    }
     pend_ = PendingClear();
     ap_ = Applied();
     enc_draws_ = 0;
+    [enc_ setVertexBuffer:default_attr_buf_ offset:0 atIndex:30];
     if (active_occ_) [enc_ setVisibilityResultMode:MTLVisibilityResultModeCounting offset:(NSUInteger)active_occ_->vis_slot * 8];
     // GPU use bookkeeping for readbacks / locks of the attachments
     const uint64_t s = serial_;
     for (int i = 0; i < 4; i++) if (rt_[i]) rt_[i]->td->last_use = s;
-    if (ds_) ds_->td->last_use = s;
+    if (has_ds && ds_) ds_->td->last_use = s;
     return enc_;
 }
 

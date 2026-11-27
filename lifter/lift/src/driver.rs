@@ -102,6 +102,7 @@ pub fn run_lift(ctx: &mut LiftCtx, outdir: &Path, args: &[String], log: &mut dyn
 fn write_imports_json(c: &LiftCtx, args: &[String], outdir: &Path) -> Result<()> {
     let sigs_path = args.iter().position(|a| a == "--sigs").and_then(|i| args.get(i + 1)).cloned().unwrap_or_else(|| "../runtime/hle/sigs_generated.inc".to_string());
     let mut sig: std::collections::HashMap<(String, String), (char, u32)> = std::collections::HashMap::new();
+    let mut sig_ord: std::collections::HashMap<(String, u32), (char, u32)> = std::collections::HashMap::new();
     if let Ok(txt) = fs::read_to_string(&sigs_path) {
         for l in txt.lines() {
             let l = l.trim();
@@ -112,9 +113,13 @@ fn write_imports_json(c: &LiftCtx, args: &[String], outdir: &Path) -> Result<()>
             if f.len() >= 5 {
                 let dll = f[0].trim_matches('"').to_lowercase();
                 let name = f[1].trim_matches('"').to_string();
+                let ord: u32 = f[2].parse().unwrap_or(0);
                 let conv = f[3].trim_matches('\'').chars().next().unwrap_or('?');
                 let pop: u32 = f[4].parse().unwrap_or(0);
-                sig.insert((dll, name), (conv, pop));
+                sig.insert((dll.clone(), name), (conv, pop));
+                if ord != 0 && conv != '?' {
+                    sig_ord.entry((dll, ord)).or_insert((conv, pop));
+                }
             }
         }
     }
@@ -123,7 +128,7 @@ fn write_imports_json(c: &LiftCtx, args: &[String], outdir: &Path) -> Result<()>
     for (i, im) in c.prog.imports.iter().enumerate() {
         let (conv, pop) = match &im.name {
             Some(n) => sig.get(&(im.dll.clone(), n.clone())).copied().unwrap_or(('?', 0)),
-            None => ('?', 0),
+            None => sig_ord.get(&(im.dll.clone(), im.ordinal as u32)).copied().unwrap_or(('?', 0)),
         };
         let ck = conv != '?';
         if ck {

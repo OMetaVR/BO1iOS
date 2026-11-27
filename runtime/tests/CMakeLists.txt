@@ -38,6 +38,7 @@ dish_test(test_overrides test_overrides.cpp)
 dish_test(test_com test_com.cpp)
 dish_test(test_runtime_run test_runtime_run.cpp)
 dish_test(test_window test_window.cpp)
+dish_test(test_dw test_dw.cpp)
 dish_test(test_dsound test_dsound.cpp)
 dish_test(test_input test_input.cpp)
 

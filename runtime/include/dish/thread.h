@@ -15,6 +15,8 @@ enum : uint32_t {
     TEB_EXCEPTION_LIST = 0x00, TEB_STACK_BASE = 0x04, TEB_STACK_LIMIT = 0x08, TEB_SELF = 0x18, TEB_PID = 0x20,
     TEB_TID = 0x24, TEB_PEB = 0x30, TEB_TLS_ARRAY = 0x2C, TEB_LAST_ERROR = 0x34, TEB_TLS_SLOTS = 0xE10,
     TEB_TLS_EXPANSION = 0xF94, TEB_SIZE = 0x1000,
+    // private: esp, eax, ebx, esi, edi of a non-local jump into a landing pad (lifter ehcont::TEB_RESUME_REGS)
+    TEB_RESUME_REGS = 0xFA0,
 };
 constexpr uint32_t kTlsMinSlots = 64;
 constexpr uint32_t kTlsMaxSlots = 1088;

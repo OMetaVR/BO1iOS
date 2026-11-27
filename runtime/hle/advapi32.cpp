@@ -6,6 +6,7 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <random>
 #include <vector>
 
 namespace dish {
@@ -277,6 +278,51 @@ uint32_t adv_GetUserNameA(uint32_t buf, uint32_t psz) {
     return 1;
 }
 
+uint32_t adv_CryptAcquireContext(uint32_t phprov, uint32_t, uint32_t, uint32_t, uint32_t) {
+    if (phprov) wr32(phprov, 0x43525950u);
+    return 1;
+}
+uint32_t adv_CryptReleaseContext(uint32_t, uint32_t) { return 1; }
+uint32_t adv_CryptGenRandom(uint32_t, uint32_t len, uint32_t buf) {
+    if (!buf && len) { set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+    static thread_local std::mt19937_64 rng{std::random_device{}()};
+    uint32_t i = 0;
+    while (i + 8 <= len) {
+        uint64_t v = rng();
+        memcpy(guest_base + buf + i, &v, 8);
+        i += 8;
+    }
+    if (i < len) {
+        uint64_t v = rng();
+        memcpy(guest_base + buf + i, &v, len - i);
+    }
+    return 1;
+}
+uint32_t adv_InitializeSecurityDescriptor(uint32_t psd, uint32_t rev) {
+    if (!psd || rev != 1) { set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+    memset(guest_base + psd, 0, 20);
+    wr8(psd, (uint8_t)rev);
+    return 1;
+}
+uint32_t adv_SetSecurityDescriptorDacl(uint32_t, uint32_t, uint32_t, uint32_t) { return 1; }
+uint32_t adv_OpenProcessToken(uint32_t, uint32_t, uint32_t ptok) {
+    if (ptok) wr32(ptok, handle_alloc(new KEvent(true, true)));
+    return 1;
+}
+uint32_t adv_OpenThreadToken(uint32_t, uint32_t, uint32_t, uint32_t ptok) {
+    if (ptok) wr32(ptok, handle_alloc(new KEvent(true, true)));
+    return 1;
+}
+uint32_t adv_LookupPrivilegeValueA(uint32_t, uint32_t, uint32_t pluid) {
+    if (pluid) { wr32(pluid, 1); wr32(pluid + 4, 0); }
+    return 1;
+}
+uint32_t adv_AdjustTokenPrivileges(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t retlen) {
+    if (retlen) wr32(retlen, 0);
+    set_last_error(0);
+    return 1;
+}
+
 }  // namespace
 
 HLE("advapi32.dll", "RegOpenKeyExW", Stdcall, adv_RegOpenKeyExW);
@@ -296,5 +342,15 @@ HLE("advapi32.dll", "RegDeleteKeyW", Stdcall, adv_RegDeleteKeyW);
 HLE("advapi32.dll", "RegFlushKey", Stdcall, adv_RegFlushKey);
 HLE("advapi32.dll", "GetUserNameW", Stdcall, adv_GetUserNameW);
 HLE("advapi32.dll", "GetUserNameA", Stdcall, adv_GetUserNameA);
+HLE("advapi32.dll", "CryptAcquireContextA", Stdcall, adv_CryptAcquireContext);
+HLE("advapi32.dll", "CryptAcquireContextW", Stdcall, adv_CryptAcquireContext);
+HLE("advapi32.dll", "CryptReleaseContext", Stdcall, adv_CryptReleaseContext);
+HLE("advapi32.dll", "CryptGenRandom", Stdcall, adv_CryptGenRandom);
+HLE("advapi32.dll", "InitializeSecurityDescriptor", Stdcall, adv_InitializeSecurityDescriptor);
+HLE("advapi32.dll", "SetSecurityDescriptorDacl", Stdcall, adv_SetSecurityDescriptorDacl);
+HLE("advapi32.dll", "OpenProcessToken", Stdcall, adv_OpenProcessToken);
+HLE("advapi32.dll", "OpenThreadToken", Stdcall, adv_OpenThreadToken);
+HLE("advapi32.dll", "LookupPrivilegeValueA", Stdcall, adv_LookupPrivilegeValueA);
+HLE("advapi32.dll", "AdjustTokenPrivileges", Stdcall, adv_AdjustTokenPrivileges);
 
 }  // namespace dish

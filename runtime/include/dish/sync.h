@@ -67,6 +67,10 @@ void process_mark_done(KProcess *p, uint32_t code);
 uint32_t wait_objects(KObject *const *objs, uint32_t n, bool wait_all, uint32_t timeout_ms, uint32_t tid);
 void sleep_ms(uint32_t ms);
 
+// Per-thread user-mode I/O APC queue (for ReadFileEx + alertable waits like SleepEx).
+void apc_queue_io(uint32_t routine, uint32_t err, uint32_t bytes, uint32_t overlapped);
+bool apc_drain(uint32_t esp);
+
 // Parking lot: block while *(uint32_t*)(guest_base+addr) == expected; wake wakes all/one waiters on an address.
 // timeout_ms == INFINITE_TIMEOUT blocks forever. Returns false on timeout.
 bool park(uint32_t addr, uint32_t expected, uint32_t timeout_ms);

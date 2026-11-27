@@ -45,6 +45,22 @@ uint32_t ole_StringFromGUID2(uint32_t g, uint32_t buf, int32_t cch) {
     write_wstr(buf, (size_t)cch, utf8_to_utf16(tmp));
     return 39;
 }
+uint32_t ole_CLSIDFromString(uint32_t lpsz, uint32_t pclsid) {
+    if (!lpsz || !pclsid) return 0x80070057u;   // E_INVALIDARG
+    std::string s = read_wstr_utf8(lpsz);
+    unsigned d1, d2, d3, b[8];
+    if (sscanf(s.c_str(), "{%8x-%4x-%4x-%2x%2x-%2x%2x%2x%2x%2x%2x}", &d1, &d2, &d3,
+               &b[0], &b[1], &b[2], &b[3], &b[4], &b[5], &b[6], &b[7]) != 11) {
+        return 0x800401F3u;   // CO_E_CLASSSTRING
+    }
+    wr32(pclsid, d1);
+    wr16(pclsid + 4, (uint16_t)d2);
+    wr16(pclsid + 6, (uint16_t)d3);
+    for (int i = 0; i < 8; i++) wr8(pclsid + 8 + i, (uint8_t)b[i]);
+    return S_OK_;
+}
+uint32_t ole_CoTaskMemAlloc(uint32_t cb) { return heap_alloc(heap_process(), 0, cb ? cb : 1); }
+void ole_CoTaskMemFree(uint32_t pv) { if (pv) heap_free(heap_process(), 0, pv); }
 
 // ---- oleaut32
 uint32_t oa_SysAllocStringLen(uint32_t s, uint32_t len) {
@@ -113,57 +129,58 @@ uint32_t sh_ShellExecuteW(uint32_t, uint32_t op, uint32_t file, uint32_t, uint32
     LOGI(LC_HLE, "ShellExecuteW(%s, %s) ignored", op ? read_wstr_utf8(op).c_str() : "", file ? read_wstr_utf8(file).c_str() : "");
     return 33;
 }
+uint32_t sh_ShellExecuteA(uint32_t, uint32_t op, uint32_t file, uint32_t, uint32_t, uint32_t) {
+    LOGI(LC_HLE, "ShellExecuteA(%s, %s) ignored", op ? read_astr_utf8(op).c_str() : "", file ? read_astr_utf8(file).c_str() : "");
+    return 33;
+}
 
-// ---- winmm waveOut: report no device
+// ---- winmm waveOut/waveIn/mixer: report no device
 uint32_t mm_waveOutOpen(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) { return 4; }   // MMSYSERR_NODRIVER
 uint32_t mm_waveOutGetNumDevs() { return 0; }
+uint32_t mm_waveInGetNumDevs() { return 0; }
+uint32_t mm_mixerGetNumDevs() { return 0; }
+uint32_t mm_mixerOpen(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) { return 2; }   // MMSYSERR_BADDEVICEID
+uint32_t mm_mixerClose(uint32_t) { return 0; }
+uint32_t mm_mixer3(uint32_t, uint32_t, uint32_t) { return 2; }
 
-// ---- wsock32 (no networking)
-constexpr int32_t SOCKET_ERROR_ = -1;
-constexpr uint32_t WSAENOTSOCK = 10038, WSAEAFNOSUPPORT = 10047, WSAHOST_NOT_FOUND = 11001;
-uint32_t ws_WSAStartup(uint32_t ver, uint32_t data) {
-    memset(guest_base + data, 0, 400);
-    wr16(data, (uint16_t)ver);
-    wr16(data + 2, 0x0202);
-    write_astr(data + 4, 257, "BO1iOS runtime sockets (disabled)");
-    write_astr(data + 261, 129, "Running");
-    wr16(data + 390, 0);
-    return 0;
+// ---- psapi
+uint32_t ps_GetProcessMemoryInfo(uint32_t, uint32_t p, uint32_t cb) {
+    if (!p || cb < 40) return 0;
+    memset(guest_base + p, 0, cb);
+    wr32(p + 0, cb);
+    wr32(p + 8, 256u << 20);    // PeakWorkingSetSize
+    wr32(p + 12, 256u << 20);   // WorkingSetSize
+    wr32(p + 32, 256u << 20);   // PagefileUsage
+    wr32(p + 36, 256u << 20);   // PeakPagefileUsage
+    return 1;
 }
-int32_t ws_WSACleanup() { return 0; }
-uint32_t ws_WSAGetLastError() { return get_last_error(); }
-void ws_WSASetLastError(uint32_t e) { set_last_error(e); }
-uint32_t ws_socket(int32_t, int32_t, int32_t) { set_last_error(WSAEAFNOSUPPORT); return 0xFFFFFFFFu; }
-int32_t ws_closesocket(uint32_t) { return 0; }
-int32_t ws_fail_notsock() { set_last_error(WSAENOTSOCK); return SOCKET_ERROR_; }
-int32_t ws_bind(uint32_t, uint32_t, int32_t) { return ws_fail_notsock(); }
-int32_t ws_ioctlsocket(uint32_t, uint32_t, uint32_t) { return ws_fail_notsock(); }
-int32_t ws_setsockopt(uint32_t, int32_t, int32_t, uint32_t, int32_t) { return ws_fail_notsock(); }
-int32_t ws_getsockopt(uint32_t, int32_t, int32_t, uint32_t, uint32_t) { return ws_fail_notsock(); }
-int32_t ws_getsockname(uint32_t, uint32_t, uint32_t) { return ws_fail_notsock(); }
-int32_t ws_connect(uint32_t, uint32_t, int32_t) { return ws_fail_notsock(); }
-int32_t ws_listen(uint32_t, int32_t) { return ws_fail_notsock(); }
-uint32_t ws_accept(uint32_t, uint32_t, uint32_t) { set_last_error(WSAENOTSOCK); return 0xFFFFFFFFu; }
-int32_t ws_send(uint32_t, uint32_t, int32_t, int32_t) { return ws_fail_notsock(); }
-int32_t ws_sendto(uint32_t, uint32_t, int32_t, int32_t, uint32_t, int32_t) { return ws_fail_notsock(); }
-int32_t ws_recv(uint32_t, uint32_t, int32_t, int32_t) { return ws_fail_notsock(); }
-int32_t ws_recvfrom(uint32_t, uint32_t, int32_t, int32_t, uint32_t, uint32_t) { return ws_fail_notsock(); }
-int32_t ws_select(int32_t, uint32_t, uint32_t, uint32_t, uint32_t) { return 0; }
-int32_t ws_gethostname(uint32_t buf, int32_t len) {
-    if (len < 14) { set_last_error(10014); return SOCKET_ERROR_; }
-    write_astr(buf, (size_t)len, "DISHONORED-PC");
-    return 0;
+
+// ---- d3dx9_43 (fallback stubs; log if ever called at runtime)
+uint32_t d3dx_CompileShader(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t fn, uint32_t prof, uint32_t, uint32_t out, uint32_t err, uint32_t ct) {
+    LOGW(LC_HLE, "D3DXCompileShader(%s, %s) -> E_FAIL", fn ? read_astr(fn).c_str() : "?", prof ? read_astr(prof).c_str() : "?");
+    if (out) wr32(out, 0);
+    if (err) wr32(err, 0);
+    if (ct) wr32(ct, 0);
+    return E_FAIL_;
 }
-uint32_t ws_gethostbyname(uint32_t) { set_last_error(WSAHOST_NOT_FOUND); return 0; }
-uint32_t ws_gethostbyaddr(uint32_t, int32_t, int32_t) { set_last_error(WSAHOST_NOT_FOUND); return 0; }
-uint32_t ws_htons(uint32_t v) { return (uint16_t)(((v & 0xFF) << 8) | ((v >> 8) & 0xFF)); }
-uint32_t ws_htonl(uint32_t v) { return __builtin_bswap32(v); }
-uint32_t ws_inet_addr(uint32_t s) {
-    unsigned a, b, c, d;
-    char tail;
-    std::string str = read_astr(s);
-    if (sscanf(str.c_str(), "%u.%u.%u.%u%c", &a, &b, &c, &d, &tail) != 4 || a > 255 || b > 255 || c > 255 || d > 255) return 0xFFFFFFFFu;
-    return a | (b << 8) | (c << 16) | (d << 24);
+uint32_t d3dx_SaveSurfaceToFileA(uint32_t path, uint32_t, uint32_t, uint32_t, uint32_t) {
+    LOGW(LC_HLE, "D3DXSaveSurfaceToFileA(%s) -> E_FAIL", path ? read_astr(path).c_str() : "?");
+    return E_FAIL_;
+}
+uint32_t d3dx_CreateBuffer(uint32_t, uint32_t out) {
+    LOGW(LC_HLE, "D3DXCreateBuffer -> E_FAIL");
+    if (out) wr32(out, 0);
+    return E_FAIL_;
+}
+uint32_t d3dx_GetShaderConstantTable(uint32_t, uint32_t out) {
+    LOGW(LC_HLE, "D3DXGetShaderConstantTable -> E_FAIL");
+    if (out) wr32(out, 0);
+    return E_FAIL_;
+}
+uint32_t d3dx_GetShaderSemantics(uint32_t, uint32_t, uint32_t pcnt) {
+    LOGW(LC_HLE, "D3DXGetShaderInput/OutputSemantics -> E_FAIL");
+    if (pcnt) wr32(pcnt, 0);
+    return E_FAIL_;
 }
 
 uint32_t ip_GetAdaptersInfo(uint32_t, uint32_t) { return 232; }   // ERROR_NO_DATA
@@ -177,6 +194,9 @@ HLE("ole32.dll", "CoUninitialize", Stdcall, ole_CoUninitialize);
 HLE("ole32.dll", "CoCreateGuid", Stdcall, ole_CoCreateGuid);
 HLE("ole32.dll", "CoCreateInstance", Stdcall, ole_CoCreateInstance);
 HLE("ole32.dll", "StringFromGUID2", Stdcall, ole_StringFromGUID2);
+HLE("ole32.dll", "CLSIDFromString", Stdcall, ole_CLSIDFromString);
+HLE("ole32.dll", "CoTaskMemAlloc", Stdcall, ole_CoTaskMemAlloc);
+HLE("ole32.dll", "CoTaskMemFree", Stdcall, ole_CoTaskMemFree);
 HLE("oleaut32.dll", "SysAllocString", Stdcall, oa_SysAllocString);
 HLE("oleaut32.dll", "SysAllocStringLen", Stdcall, oa_SysAllocStringLen);
 HLE("oleaut32.dll", "SysFreeString", Stdcall, oa_SysFreeString);
@@ -186,35 +206,25 @@ HLE("shell32.dll", "SHGetFolderPathA", Stdcall, sh_SHGetFolderPathA);
 HLE("shell32.dll", "SHGetSpecialFolderPathW", Stdcall, sh_SHGetSpecialFolderPathW);
 HLE("shell32.dll", "CommandLineToArgvW", Stdcall, sh_CommandLineToArgvW);
 HLE("shell32.dll", "ShellExecuteW", Stdcall, sh_ShellExecuteW);
+HLE("shell32.dll", "ShellExecuteA", Stdcall, sh_ShellExecuteA);
 HLE("winmm.dll", "waveOutOpen", Stdcall, mm_waveOutOpen);
 HLE("winmm.dll", "waveOutGetNumDevs", Stdcall, mm_waveOutGetNumDevs);
-HLE("wsock32.dll", "WSAStartup", Stdcall, ws_WSAStartup);
-HLE("wsock32.dll", "WSACleanup", Stdcall, ws_WSACleanup);
-HLE("wsock32.dll", "WSAGetLastError", Stdcall, ws_WSAGetLastError);
-HLE("wsock32.dll", "WSASetLastError", Stdcall, ws_WSASetLastError);
-HLE("wsock32.dll", "socket", Stdcall, ws_socket);
-HLE("wsock32.dll", "closesocket", Stdcall, ws_closesocket);
-HLE("wsock32.dll", "bind", Stdcall, ws_bind);
-HLE("wsock32.dll", "ioctlsocket", Stdcall, ws_ioctlsocket);
-HLE("wsock32.dll", "setsockopt", Stdcall, ws_setsockopt);
-HLE("wsock32.dll", "getsockopt", Stdcall, ws_getsockopt);
-HLE("wsock32.dll", "getsockname", Stdcall, ws_getsockname);
-HLE("wsock32.dll", "connect", Stdcall, ws_connect);
-HLE("wsock32.dll", "listen", Stdcall, ws_listen);
-HLE("wsock32.dll", "accept", Stdcall, ws_accept);
-HLE("wsock32.dll", "send", Stdcall, ws_send);
-HLE("wsock32.dll", "sendto", Stdcall, ws_sendto);
-HLE("wsock32.dll", "recv", Stdcall, ws_recv);
-HLE("wsock32.dll", "recvfrom", Stdcall, ws_recvfrom);
-HLE("wsock32.dll", "select", Stdcall, ws_select);
-HLE("wsock32.dll", "gethostname", Stdcall, ws_gethostname);
-HLE("wsock32.dll", "gethostbyname", Stdcall, ws_gethostbyname);
-HLE("wsock32.dll", "gethostbyaddr", Stdcall, ws_gethostbyaddr);
-HLE("wsock32.dll", "htons", Stdcall, ws_htons);
-HLE("wsock32.dll", "ntohs", Stdcall, ws_htons);
-HLE("wsock32.dll", "htonl", Stdcall, ws_htonl);
-HLE("wsock32.dll", "ntohl", Stdcall, ws_htonl);
-HLE("wsock32.dll", "inet_addr", Stdcall, ws_inet_addr);
+HLE("winmm.dll", "waveInGetNumDevs", Stdcall, mm_waveInGetNumDevs);
+HLE("winmm.dll", "mixerGetNumDevs", Stdcall, mm_mixerGetNumDevs);
+HLE("winmm.dll", "mixerOpen", Stdcall, mm_mixerOpen);
+HLE("winmm.dll", "mixerClose", Stdcall, mm_mixerClose);
+HLE("winmm.dll", "mixerGetDevCapsA", Stdcall, mm_mixer3);
+HLE("winmm.dll", "mixerGetLineInfoA", Stdcall, mm_mixer3);
+HLE("winmm.dll", "mixerGetLineControlsA", Stdcall, mm_mixer3);
+HLE("winmm.dll", "mixerGetControlDetailsA", Stdcall, mm_mixer3);
+HLE("winmm.dll", "mixerSetControlDetails", Stdcall, mm_mixer3);
+HLE("psapi.dll", "GetProcessMemoryInfo", Stdcall, ps_GetProcessMemoryInfo);
+HLE("d3dx9_43.dll", "D3DXCompileShader", Stdcall, d3dx_CompileShader);
+HLE("d3dx9_43.dll", "D3DXSaveSurfaceToFileA", Stdcall, d3dx_SaveSurfaceToFileA);
+HLE("d3dx9_43.dll", "D3DXCreateBuffer", Stdcall, d3dx_CreateBuffer);
+HLE("d3dx9_43.dll", "D3DXGetShaderConstantTable", Stdcall, d3dx_GetShaderConstantTable);
+HLE("d3dx9_43.dll", "D3DXGetShaderInputSemantics", Stdcall, d3dx_GetShaderSemantics);
+HLE("d3dx9_43.dll", "D3DXGetShaderOutputSemantics", Stdcall, d3dx_GetShaderSemantics);
 HLE("iphlpapi.dll", "GetAdaptersInfo", Stdcall, ip_GetAdaptersInfo);
 HLE("powrprof.dll", "CallNtPowerInformation", Stdcall, pp_CallNtPowerInformation);
 

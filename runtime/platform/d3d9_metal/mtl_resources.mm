@@ -71,8 +71,13 @@ bool BufferCore::create(MtlDevice *d, uint32_t sz, DWORD u, D3DPOOL p) {
     size = sz;
     usage = u;
     pool = p;
+    guest_addr = 0;
     if (sz == 0) return false;
-    buf = dev->acquire_buffer(sz);
+    if (use_guest_backing()) buf = dev->acquire_guest_buffer(sz, &guest_addr);
+    if (!buf) {
+        guest_addr = 0;
+        buf = dev->acquire_buffer(sz);
+    }
     if (!buf) return false;
     memacct_gpu_add((int64_t)buf.length);
     stats().gpu_bytes_buffers += buf.length;
@@ -83,8 +88,10 @@ void BufferCore::destroy() {
     if (buf) {
         memacct_gpu_add(-(int64_t)buf.length);
         stats().gpu_bytes_buffers -= buf.length;
-        dev->retire_buffer(buf, last_use);
+        if (guest_addr) dev->retire_guest_buffer(buf, guest_addr, last_use);
+        else dev->retire_buffer(buf, last_use);
         buf = nil;
+        guest_addr = 0;
         dev->live_dec();
     }
 }
@@ -96,10 +103,17 @@ HRESULT BufferCore::lock(uint32_t off, uint32_t len, void **pp, DWORD flags) {
     if (in_flight && !(flags & (D3DLOCK_NOOVERWRITE | D3DLOCK_READONLY))) {
         if (flags & D3DLOCK_DISCARD) {
             // rename: the GPU keeps reading the old storage, the CPU gets fresh memory
-            id<MTLBuffer> fresh = dev->acquire_buffer(size);
+            uint32_t fresh_guest = 0;
+            id<MTLBuffer> fresh = use_guest_backing() ? dev->acquire_guest_buffer(size, &fresh_guest) : dev->acquire_buffer(size);
+            if (!fresh && use_guest_backing()) {
+                fresh_guest = 0;
+                fresh = dev->acquire_buffer(size);
+            }
             if (fresh) {
-                dev->retire_buffer(buf, last_use);
+                if (guest_addr) dev->retire_guest_buffer(buf, guest_addr, last_use);
+                else dev->retire_buffer(buf, last_use);
                 buf = fresh;
+                guest_addr = fresh_guest;
                 last_use = 0;
             } else dev->wait_serial(last_use);
         } else {

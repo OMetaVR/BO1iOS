@@ -248,7 +248,8 @@ uint32_t u32_EnumDisplayMonitors(const HleCtx &c, uint32_t hdc, uint32_t clip, u
 uint32_t mbox(uint32_t text, uint32_t caption, uint32_t flags, bool wide) {
     std::string t = text ? (wide ? read_wstr_utf8(text) : read_astr_utf8(text)) : "", c = caption ? (wide ? read_wstr_utf8(caption) : read_astr_utf8(caption)) : "";
     LOGW(LC_WIN, "MessageBox [%s]: %s", c.c_str(), t.c_str());
-    (void)flags;
+    uint32_t kind = flags & 0xFu;
+    if (kind == 3 || kind == 4) return 7;   // IDNO for MB_YESNOCANCEL / MB_YESNO (decline Safe Mode prompts)
     return 1;   // IDOK
 }
 uint32_t u32_MessageBoxW(uint32_t, uint32_t t, uint32_t c, uint32_t f) { return mbox(t, c, f, true); }
@@ -349,6 +350,7 @@ HLE("user32.dll", "EmptyClipboard", Stdcall, u32_EmptyClipboard);
 HLE("user32.dll", "GetClipboardData", Stdcall, u32_GetClipboardData);
 HLE("user32.dll", "SetClipboardData", Stdcall, u32_SetClipboardData);
 HLE("user32.dll", "SetWindowsHookExW", Stdcall, u32_SetWindowsHookExW);
+HLE("user32.dll", "SetWindowsHookExA", Stdcall, u32_SetWindowsHookExW);
 HLE("user32.dll", "UnhookWindowsHookEx", Stdcall, u32_UnhookWindowsHookEx);
 HLE("user32.dll", "CallNextHookEx", Stdcall, u32_CallNextHookEx);
 HLE("user32.dll", "RegisterHotKey", Stdcall, u32_RegisterHotKey);

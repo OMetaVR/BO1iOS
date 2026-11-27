@@ -175,6 +175,9 @@ public:
     // shared-storage buffer pool for dynamic data (vertex / index renames, upload staging): buffers come back once the GPU is done with them
     id<MTLBuffer> acquire_buffer(size_t size);
     void retire_buffer(id<MTLBuffer> b, uint64_t last_use_serial);
+    // zero-copy guest-backed buffer pool: wraps guest VM pages via newBufferWithBytesNoCopy so Lock/Unlock avoids staging copies
+    id<MTLBuffer> acquire_guest_buffer(size_t size, uint32_t *guest_out);
+    void retire_guest_buffer(id<MTLBuffer> b, uint32_t guest_addr, uint64_t last_use_serial);
     bool query_occlusion_slot(MtlQuery *q);
     void occ_begin(MtlQuery *q);
     void occ_end(MtlQuery *q);
@@ -297,7 +300,6 @@ private:
         size_t vs_coff = 0, ps_coff = 0;
         void *vs_cbuf_raw = nullptr, *ps_cbuf_raw = nullptr;
         uint32_t ps_extra[4] = {~0u, ~0u, ~0u, ~0u};
-        bool default_attr = false;
     } ap_;
     struct ConstCache { uint64_t sid = 0, ver = 0, epoch = 0; id<MTLBuffer> buf = nil; size_t off = 0; };
     ConstCache cc_[2];                           // last gathered constant block per stage (0 = vertex, 1 = pixel)
@@ -306,8 +308,17 @@ private:
     uint64_t ring_epoch_ = 1;                   // bumped when the frame ring slot changes
     struct Retired { id<MTLBuffer> buf; uint64_t serial; };
     std::unordered_map<size_t, std::vector<Retired>> buffer_pool_;
+    struct RetiredGuest { id<MTLBuffer> buf; uint32_t guest_addr; uint64_t serial; };
+    std::unordered_map<size_t, std::vector<RetiredGuest>> guest_buffer_pool_;
+    size_t guest_pool_bytes_ = 0;
     std::mutex pool_mu_;
     // caches
+    bool pso_dirty_ = true;
+    bool dss_dirty_ = true;
+    uint32_t smp_dirty_mask_ = (1u << kMaxSamplers) - 1;
+    id<MTLRenderPipelineState> cur_pso_ = nil;
+    id<MTLDepthStencilState> cur_dss_ = nil;
+    id<MTLSamplerState> cur_smp_[kMaxSamplers] = {};
     // pipelines: built asynchronously by Metal and the draws that need them are skipped
     // until ready (like draws whose shaders are compiling), so a new material does not stall the render thread
     struct PsoEntry { id<MTLRenderPipelineState> pso = nil; std::atomic<int> state{0}; };   // 0 building, 1 ready, 2 failed
@@ -327,6 +338,7 @@ private:
     int64_t last_present_ns_ = 0;
     bool signal_frame_ = false;
     bool enc_srgb_ = false;
+    bool enc_has_ds_ = false;
     bool thermal_serious_ = false;
     id<MTLSamplerState> present_smp_[2] = {nil, nil};
     // per-pass GPU timing of selected frames (DISH_METAL_PASS_TIMING)

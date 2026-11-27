@@ -1,15 +1,18 @@
 // steam_api.dll for a device without a Steam client. The game's files are the user's own, verified by SHA-256 at load (the BYO
-// requirement); this layer only lets the Steam build run where no Steam client can exist. It does not impersonate an account or
-// ownership: SteamAPI_Init succeeds (Dishonored assumes it does: some engine code, e.g. a pool task enumerating Steam Cloud files,
-// uses the interface pointers that are only fetched after a successful init), but the user is signed out (BLoggedOn false, invalid
-// SteamID), there are no achievements, DLC, friends or overlay, and no callback is ever delivered. Steam Cloud is a local folder
-// (the game keeps its saves there; see cloud_method).
+// requirement); this layer only lets the Steam build run where no Steam client can exist. There is one local account (BLoggedOn
+// true, a fixed individual SteamID, the persona name "Player") so the game's Demonware sign-in can run against the in-process
+// Demonware emulation (hle/dw_server.cpp): RequestEncryptedAppTicket completes through its call result on the next
+// SteamAPI_RunCallbacks and GetEncryptedAppTicket returns the data the game asked to include. Installed DLC is reported from the
+// zone files present. There are no achievements, friends or overlay, and broadcast callbacks are never posted. Steam Cloud is a
+// local folder (see cloud_method).
 //
 // The interfaces are guest objects whose vtables lead to host methods that report "nothing" (false, 0, empty strings, invalid IDs
 // and API call handles). Vtable layouts and stack argument sizes come from the interface versions the game was built against
 // (steam_ifaces.inc, generated from Open Steamworks headers and checked against the game's call sites): a wrong argument size would
 // unbalance the guest stack, so every slot is described exactly.
+#include "dish/call.h"
 #include "dish/config.h"
+#include "dish/dw.h"
 #include "dish/heap.h"
 #include "dish/hle.h"
 #include "dish/log.h"
@@ -37,8 +40,45 @@ constexpr uint32_t kGameAppId = 42700;
 
 uint32_t g_objects[kIfaces];
 uint32_t g_empty_str;
+uint32_t g_player_str;
 std::once_flag g_once;
 std::atomic<uint8_t> g_logged[kIfaces][64];
+
+// Asynchronous calls (SteamAPICall_t): the result is posted on the next SteamAPI_RunCallbacks to the CCallResult registered for the
+// handle. The only one so far is the encrypted app ticket the Demonware sign-in asks for (hle/dw_server.cpp).
+struct PendingCall { uint64_t handle; std::vector<uint8_t> result; };
+std::mutex g_call_mu;
+std::vector<PendingCall> g_calls;
+std::unordered_map<uint64_t, uint32_t> g_call_results;   // handle -> CCallbackBase *
+uint64_t g_next_call = 0x100;
+std::vector<uint8_t> g_ticket_data;   // what the game asked RequestEncryptedAppTicket to include
+
+uint64_t post_call(std::vector<uint8_t> result) {
+    std::lock_guard<std::mutex> lk(g_call_mu);
+    const uint64_t h = g_next_call++;
+    g_calls.push_back({h, std::move(result)});
+    return h;
+}
+
+bool has_dlc_file(const char *rel) {
+    if (config().game_root.empty()) return false;
+    struct stat st;
+    std::string p = config().game_root + "/" + rel;
+    return stat(p.c_str(), &st) == 0;
+}
+
+uint32_t check_dlc_installed(uint32_t appid) {
+    bool ok = false;
+    switch (appid) {
+        case 42716: case 42717: ok = has_dlc_file("zone/English/en_zombie_cosmodrome.ff") || has_dlc_file("zone/common/zombie_cosmodrome.ff"); break;
+        case 42718: case 42719: ok = has_dlc_file("zone/English/en_zombie_coast.ff") || has_dlc_file("zone/common/zombie_coast.ff"); break;
+        case 42722: case 42723: ok = has_dlc_file("zone/English/en_zombie_temple.ff") || has_dlc_file("zone/common/zombie_temple.ff"); break;
+        case 42724: case 42725: ok = has_dlc_file("zone/English/en_zombie_moon.ff") || has_dlc_file("zone/common/zombie_moon.ff"); break;
+        default: break;
+    }
+    LOGI(LC_HLE, "Steam (offline) ISteamApps::BIsDlcInstalled(%u) -> %d", appid, ok ? 1 : 0);
+    return ok ? 1u : 0u;
+}
 
 // ---- Steam Cloud (ISteamRemoteStorage) on a local folder: Dishonored keeps its saves (DishonoredN.sav, DisAutoSave0/1.sav,
 // PROFILE.SAV ...) in Steam Cloud, so without this nothing is ever saved. Files live in <save_dir>/SteamCloud, the same names Steam
@@ -162,16 +202,50 @@ GuestRet steam_method(uint32_t esp, uint32_t, uint32_t, uint32_t) {
         if (buf && size > guest.size()) { memcpy(guest_base + buf, guest.c_str(), guest.size() + 1); r = 1; }
         return guest_ret(r, 0, m.arg_bytes);
     }
+    if (!strcmp(it.name, "User") && !strcmp(m.name, "RequestEncryptedAppTicket")) {
+        // (void *pDataToInclude, int cbDataToInclude) -> SteamAPICall_t; EncryptedAppTicketResponse_t { EResult m_eResult = OK }.
+        // The ticket is the included data itself: the in-process Demonware server reads it as is (no Steam encryption to undo).
+        const uint32_t p = rd32(esp + 4), n = std::min<uint32_t>(rd32(esp + 8), 4096);
+        {
+            std::lock_guard<std::mutex> lk(g_call_mu);
+            g_ticket_data.assign(guest_base + p, guest_base + p + (p ? n : 0));
+        }
+        const uint64_t h = post_call({1, 0, 0, 0});
+        LOGI(LC_HLE, "Steam: RequestEncryptedAppTicket(%u bytes) -> call %llx", n, (unsigned long long)h);
+        return guest_ret((uint32_t)h, (uint32_t)(h >> 32), m.arg_bytes);
+    }
+    if (!strcmp(it.name, "User") && !strcmp(m.name, "GetEncryptedAppTicket")) {   // (void *pTicket, int cbMaxTicket, uint32 *pcbTicket) -> bool
+        const uint32_t buf = rd32(esp + 4), max = rd32(esp + 8), pcb = rd32(esp + 12);
+        std::lock_guard<std::mutex> lk(g_call_mu);
+        if (g_ticket_data.empty() || !buf || max < g_ticket_data.size()) return guest_ret(0, 0, m.arg_bytes);
+        memcpy(guest_base + buf, g_ticket_data.data(), g_ticket_data.size());
+        if (pcb) wr32(pcb, (uint32_t)g_ticket_data.size());
+        return guest_ret(1, 0, m.arg_bytes);
+    }
     switch (m.ret) {
         case SteamRet::Void: case SteamRet::U64: case SteamRet::Ptr: break;
         case SteamRet::U32:
             if (!strcmp(it.name, "Utils") && !strcmp(m.name, "GetAppID")) r = kGameAppId;
+            else if (!strcmp(it.name, "User") && !strcmp(m.name, "BLoggedOn")) r = 1;
+            else if (!strcmp(it.name, "Apps") && !strcmp(m.name, "BIsSubscribed")) r = 1;
+            else if (!strcmp(it.name, "Apps") && !strcmp(m.name, "BIsDlcInstalled")) r = check_dlc_installed(rd32(esp + 4));
             break;
         case SteamRet::Float: guest_thread->st0_ret = 0.0; break;
-        case SteamRet::Str: r = g_empty_str; break;
+        case SteamRet::Str:
+            if (!strcmp(it.name, "Friends") && !strcmp(m.name, "GetPersonaName")) r = g_player_str;
+            else r = g_empty_str;
+            break;
         case SteamRet::Struct8: {   // CSteamID / CGameID through the hidden result pointer (first stack argument)
             r = rd32(esp + 4);
-            if (r) { wr32(r, 0); wr32(r + 4, 0); }
+            if (r) {
+                if (!strcmp(it.name, "User") && !strcmp(m.name, "GetSteamID")) {
+                    wr32(r, (uint32_t)dw::kLocalSteamId);
+                    wr32(r + 4, (uint32_t)(dw::kLocalSteamId >> 32));
+                } else {
+                    wr32(r, 0);
+                    wr32(r + 4, 0);
+                }
+            }
             break;
         }
     }
@@ -180,6 +254,8 @@ GuestRet steam_method(uint32_t esp, uint32_t, uint32_t, uint32_t) {
 
 void build_objects() {
     g_empty_str = heap_alloc(heap_process(), HEAP_ZERO_MEMORY, 4);
+    g_player_str = heap_alloc(heap_process(), HEAP_ZERO_MEMORY, 16);
+    if (g_player_str) memcpy(guest_base + g_player_str, "Player", 7);
     for (size_t i = 0; i < kIfaces; i++) {
         const SteamIface &it = k_steam_ifaces[i];
         uint32_t obj = heap_alloc(heap_process(), HEAP_ZERO_MEMORY, 16 + 4 * (uint32_t)it.n);
@@ -199,16 +275,44 @@ uint32_t iface(const char *name) {
 
 uint32_t steam_Init() {
     static bool logged = false;
-    if (!logged) { logged = true; LOGI(LC_HLE, "SteamAPI_Init: no Steam client; offline Steam layer (signed out: no achievements, cloud saves or overlay)"); }
+    if (!logged) { logged = true; LOGI(LC_HLE, "SteamAPI_Init: no Steam client; offline Steam layer (local account for the Demonware emulation; no achievements or overlay)"); }
     return 1;   // bool true
 }
 void steam_Shutdown() {}
-void steam_RunCallbacks() {}
-// Callback objects stay registered with nobody: no callback or call result will ever be posted.
+// Deliver the results of completed asynchronous calls to their CCallResult: vtable slot 0 is Run(void *pvParam, bool bIOFailure,
+// SteamAPICall_t) (MSVC lays out the two Run overloads in reverse declaration order), thiscall, 16 bytes of arguments.
+void steam_RunCallbacks() {
+    std::vector<std::pair<uint32_t, PendingCall>> due;
+    {
+        std::lock_guard<std::mutex> lk(g_call_mu);
+        for (auto c = g_calls.begin(); c != g_calls.end();) {
+            auto r = g_call_results.find(c->handle);
+            if (r == g_call_results.end()) { ++c; continue; }
+            due.emplace_back(r->second, std::move(*c));
+            g_call_results.erase(r);
+            c = g_calls.erase(c);
+        }
+    }
+    for (auto &d : due) {
+        const uint32_t cb = d.first, param = heap_alloc(heap_process(), HEAP_ZERO_MEMORY, (uint32_t)d.second.result.size() + 4);
+        memcpy(guest_base + param, d.second.result.data(), d.second.result.size());
+        const uint64_t h = d.second.handle;
+        guest_invoke(rd32(rd32(cb)), Conv::Thiscall, cb, param, 0u, (uint32_t)h, (uint32_t)(h >> 32));
+        heap_free(heap_process(), 0, param);
+    }
+}
+// Callback objects (broadcast callbacks) stay registered with nobody: none is ever posted.
 void steam_RegisterCallback(uint32_t, uint32_t) {}
 void steam_UnregisterCallback(uint32_t) {}
-void steam_RegisterCallResult(uint32_t, uint64_t) {}     // (CCallbackBase *, SteamAPICall_t) on the stack: 4 + 8 bytes, cdecl
-void steam_UnregisterCallResult(uint32_t, uint64_t) {}
+void steam_RegisterCallResult(uint32_t cb, uint64_t h) {   // (CCallbackBase *, SteamAPICall_t) on the stack: 4 + 8 bytes, cdecl
+    std::lock_guard<std::mutex> lk(g_call_mu);
+    g_call_results[h] = cb;
+}
+void steam_UnregisterCallResult(uint32_t cb, uint64_t h) {
+    std::lock_guard<std::mutex> lk(g_call_mu);
+    auto r = g_call_results.find(h);
+    if (r != g_call_results.end() && r->second == cb) g_call_results.erase(r);
+}
 uint32_t steam_RestartAppIfNecessary(uint32_t) { return 0; }
 uint32_t steam_GameServer_Init(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) { return 0; }
 void steam_GameServer_RunCallbacks() {}

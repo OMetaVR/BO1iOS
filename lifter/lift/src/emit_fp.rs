@@ -29,10 +29,48 @@ impl<'a> Emitter<'a> {
         if any {
             h.push_str("    uint16_t fcc = 0;\n");
         }
-        let v: Vec<String> = (0..16).filter(|k| xmm[*k]).map(|k| format!("xmm{k} = {{0}}")).collect();
+        let vr_in = self.vr_entry_load;
+        let v: Vec<String> = (0..16)
+            .filter(|k| xmm[*k])
+            .map(|k| {
+                if vr_in & (1 << k) != 0 {
+                    format!("xmm{k}")
+                } else {
+                    format!("xmm{k} = {{0}}")
+                }
+            })
+            .collect();
         if !v.is_empty() {
             h.push_str(&format!("    v128 {};\n", v.join(", ")));
+            for k in (0..16).filter(|k| xmm[*k] && (vr_in & (1 << k) != 0)) {
+                h.push_str(&format!("    __builtin_memcpy(&xmm{k}, gt->xmm[{k}], 16);\n"));
+            }
         }
+    }
+
+    /// store the vector registers in `mask & self.vr_def` back to GuestThread
+    pub fn vr_store_mask(&mut self, mask: u16) {
+        let m = mask & self.vr_def;
+        if m == 0 {
+            return;
+        }
+        let s: Vec<String> = (0..16)
+            .filter(|k| m & (1 << k) != 0)
+            .map(|k| format!("__builtin_memcpy(gt->xmm[{k}], &xmm{k}, 16);"))
+            .collect();
+        self.line(&s.join(" "));
+    }
+    /// reload the vector registers in `mask & self.vr_mask` from GuestThread
+    pub fn vr_reload_mask(&mut self, mask: u16) {
+        let m = mask & self.vr_mask;
+        if m == 0 {
+            return;
+        }
+        let s: Vec<String> = (0..16)
+            .filter(|k| m & (1 << k) != 0)
+            .map(|k| format!("__builtin_memcpy(&xmm{k}, gt->xmm[{k}], 16);"))
+            .collect();
+        self.line(&s.join(" "));
     }
 
     fn fp_ld(&self, fmt: FMem, m: &Mem) -> String {

@@ -145,9 +145,14 @@ GuestRet guest_call(uint32_t target, uint32_t esp, uint32_t eax, uint32_t ecx, u
     GuestFn f = lookup_cached(target);
     if (__builtin_expect(f != nullptr, 1)) return f(esp, eax, ecx, edx);
     if (target == kReturnSentinel) return guest_ret(eax, edx, 0);
-    if (guest_thread) {
-        const uint32_t ebp = guest_thread->ext_regs[3];
-        if (GuestPad *p = pad_for(ebp)) resume_into(p, target, ebp);
+    if (GuestThread *g = guest_thread) {
+        const uint32_t ebp = g->ext_regs[3];
+        if (GuestPad *p = pad_for(ebp)) {
+            // the registers the jump carried, for continuations that take them from the jump (setjmp: longjmp restored them)
+            uint32_t *r = (uint32_t *)(guest_base + g->teb + TEB_RESUME_REGS);
+            r[0] = esp; r[1] = eax; r[2] = g->ext_regs[0]; r[3] = g->ext_regs[1]; r[4] = g->ext_regs[2];
+            resume_into(p, target, ebp);
+        }
     }
     return guest_unresolved(target, esp, eax, ecx, edx);
 }

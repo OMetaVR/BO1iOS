@@ -19,14 +19,23 @@ pub enum ContKind {
     Catch,
     /// SEH __except body: esp is restored from [ebp-18h]
     Except,
+    /// return address of a call to the CRT's `_setjmp3`: `longjmp` restores ebp/ebx/esi/edi/esp and jumps here with its value
+    /// in eax. The runtime parks those registers at TEB + TEB_RESUME_REGS (esp, eax, ebx, esi, edi) and the resume block reloads them.
+    Setjmp,
 }
+
+/// TEB offset of the registers a non-local jump carried (esp, eax, ebx, esi, edi), written by the runtime before it resumes a
+/// landing pad (runtime/include/dish/thread.h TEB_RESUME_REGS)
+pub const TEB_RESUME_REGS: i32 = 0xFA0;
 
 impl ContKind {
     /// ebp-relative slot holding the esp the continuation runs with
-    pub fn esp_slot(self) -> i32 {
+    /// ebp-relative slot holding the esp the continuation runs with (None: esp comes from the jump itself)
+    pub fn esp_slot(self) -> Option<i32> {
         match self {
-            ContKind::Catch => -0x10,
-            ContKind::Except => -0x18,
+            ContKind::Catch => Some(-0x10),
+            ContKind::Except => Some(-0x18),
+            ContKind::Setjmp => None,
         }
     }
 }
@@ -177,6 +186,33 @@ pub fn scan(img: &Image) -> Vec<Cont> {
                         out.insert(Cont { addr: hnd, kind: ContKind::Except, site: a });
                     }
                 }
+            }
+        }
+    }
+    // setjmp: calls to the CRT's _setjmp3 (statically linked; found by its first instructions, which save the registers into the
+    // jmp_buf: mov edx,[esp+4]; mov [edx],ebp; mov [edx+4],ebx; mov [edx+8],edi; mov [edx+0Ch],esi; mov [edx+10h],esp; mov eax,[esp];
+    // mov [edx+14h],eax)
+    const SETJMP3: [u8; 24] = [
+        0x8B, 0x54, 0x24, 0x04, 0x89, 0x2A, 0x89, 0x5A, 0x04, 0x89, 0x7A, 0x08, 0x89, 0x72, 0x0C, 0x89, 0x62, 0x10, 0x8B, 0x04, 0x24, 0x89, 0x42, 0x14,
+    ];
+    let mut setjmps: BTreeSet<u32> = BTreeSet::new();
+    for a in lo..hi.saturating_sub(SETJMP3.len() as u32) {
+        if img.in_code(a) && byte(a) == 0x8B {
+            let r = (a - lo) as usize;
+            if img.mem[r..r + SETJMP3.len()] == SETJMP3 {
+                setjmps.insert(a);
+            }
+        }
+    }
+    if !setjmps.is_empty() {
+        for a in lo..hi.saturating_sub(5) {
+            if !img.in_code(a) || byte(a) != 0xE8 {
+                continue;
+            }
+            let Some(rel) = rd32(img, a + 1) else { continue };
+            let t = (a + 5).wrapping_add(rel);
+            if setjmps.contains(&t) && decode(img, a).map_or(false, |i| i.mnemonic() == Mnemonic::Call && i.len() == 5) {
+                out.insert(Cont { addr: a + 5, kind: ContKind::Setjmp, site: a });
             }
         }
     }

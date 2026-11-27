@@ -1068,6 +1068,7 @@ static GuestRet t_IDirect3DDevice9_CreateVertexShader(uint32_t esp, uint32_t, ui
     if (__builtin_expect(!self, 0)) return d3d9_bad_this("IDirect3DDevice9::CreateVertexShader", 12);
     D3D9_TRACE("IDirect3DDevice9::CreateVertexShader", 2);
     const DWORD* a1 = (const DWORD*)(A(1) ? guest_base + A(1) : nullptr);
+    d3d9_maybe_dump_shader(a1);
     void *a2_raw = nullptr;
     IDirect3DVertexShader9** a2 = (IDirect3DVertexShader9**)&a2_raw;
     uint32_t r = 0;
@@ -1232,6 +1233,7 @@ static GuestRet t_IDirect3DDevice9_CreatePixelShader(uint32_t esp, uint32_t, uin
     if (__builtin_expect(!self, 0)) return d3d9_bad_this("IDirect3DDevice9::CreatePixelShader", 12);
     D3D9_TRACE("IDirect3DDevice9::CreatePixelShader", 2);
     const DWORD* a1 = (const DWORD*)(A(1) ? guest_base + A(1) : nullptr);
+    d3d9_maybe_dump_shader(a1);
     void *a2_raw = nullptr;
     IDirect3DPixelShader9** a2 = (IDirect3DPixelShader9**)&a2_raw;
     uint32_t r = 0;

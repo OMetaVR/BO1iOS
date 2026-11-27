@@ -143,7 +143,7 @@ TEST(misc_stubs_return_failure_not_crash) {
     CHECK_EQ(rd32(b - 4), 10u);
     CHECK_EQ(t::hle("oleaut32.dll", "SysStringLen", {b}).eax(), 5u);
     t::hle("oleaut32.dll", "SysFreeString", {b});
-    CHECK_EQ(t::hle("wsock32.dll", "socket", {2, 2, 17}).eax(), 0xFFFFFFFFu);
+    CHECK_EQ(t::hle("wsock32.dll", "socket", {23, 1, 6}).eax(), 0xFFFFFFFFu);   // AF_INET6: unsupported (sockets: test_dw)
     CHECK_EQ(t::hle("wsock32.dll", "htons", {0x1234}).eax(), 0x3412u);
     { uint32_t r = t::hle("xinput1_3.dll", "XInputGetState", {0, t::galloc(16)}).eax(); CHECK(r == 0 || r == 1167u); }   // pad present or not
     uint32_t wsa = t::galloc(400);

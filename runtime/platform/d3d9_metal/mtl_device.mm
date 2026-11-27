@@ -113,6 +113,12 @@ HRESULT MtlDevice::Reset(D3DPRESENT_PARAMETERS *pp) {
     if (pp->hDeviceWindow && reinterpret_cast<SDL_Window *>(pp->hDeviceWindow) != window_) LOGW(LC_GFX, "metal: Reset with a different window is not supported");
     st_ = DeviceState();
     ap_ = Applied();
+    pso_dirty_ = true;
+    dss_dirty_ = true;
+    smp_dirty_mask_ = (1u << kMaxSamplers) - 1;
+    cur_pso_ = nil;
+    cur_dss_ = nil;
+    for (int i = 0; i < kMaxSamplers; i++) cur_smp_[i] = nil;
     if (!create_backbuffer()) return D3DERR_DRIVERINTERNALERROR;
     *pp = pp_;
     configure_layer();
@@ -234,8 +240,10 @@ HRESULT MtlDevice::CreateVertexDeclaration(const D3DVERTEXELEMENT9 *e, IDirect3D
     return D3D_OK;
 }
 HRESULT MtlDevice::SetVertexDeclaration(IDirect3DVertexDeclaration9 *d) {
-    st_.decl = Ref<MtlVertexDecl>(static_cast<MtlVertexDecl *>(d));
     note_state(SC_DECL);
+    if (st_.decl.get() == d) return D3D_OK;
+    st_.decl = Ref<MtlVertexDecl>(static_cast<MtlVertexDecl *>(d));
+    pso_dirty_ = true;
     return D3D_OK;
 }
 HRESULT MtlDevice::GetVertexDeclaration(IDirect3DVertexDeclaration9 **pp) {
@@ -261,16 +269,20 @@ HRESULT MtlDevice::CreatePixelShader(const DWORD *code, IDirect3DPixelShader9 **
     return D3D_OK;
 }
 HRESULT MtlDevice::SetVertexShader(IDirect3DVertexShader9 *s) {
+    note_state(SC_VS);
+    if (st_.vs.get() == s) return D3D_OK;
     st_.vs = Ref<MtlVertexShader>(static_cast<MtlVertexShader *>(s));
     vs_cver_++;
-    note_state(SC_VS);
+    pso_dirty_ = true;
     return D3D_OK;
 }
 HRESULT MtlDevice::GetVertexShader(IDirect3DVertexShader9 **pp) { *pp = st_.vs.get(); if (*pp) (*pp)->AddRef(); return D3D_OK; }
 HRESULT MtlDevice::SetPixelShader(IDirect3DPixelShader9 *s) {
+    note_state(SC_PS);
+    if (st_.ps.get() == s) return D3D_OK;
     st_.ps = Ref<MtlPixelShader>(static_cast<MtlPixelShader *>(s));
     ps_cver_++;
-    note_state(SC_PS);
+    pso_dirty_ = true;
     return D3D_OK;
 }
 HRESULT MtlDevice::GetPixelShader(IDirect3DPixelShader9 **pp) { *pp = st_.ps.get(); if (*pp) (*pp)->AddRef(); return D3D_OK; }
@@ -339,6 +351,7 @@ HRESULT MtlDevice::SetRenderTarget(DWORD idx, IDirect3DSurface9 *rt) {
     if (rt_[idx].get() == s) return D3D_OK;
     end_pass();
     rt_[idx] = Ref<MtlSurface>(s);
+    pso_dirty_ = true;
     if (idx == 0 && s) {
         st_.vp = D3DVIEWPORT9{0, 0, s->width(), s->height(), 0.0f, 1.0f};
         st_.scissor = RECT{0, 0, (LONG)s->width(), (LONG)s->height()};
@@ -357,6 +370,8 @@ HRESULT MtlDevice::SetDepthStencilSurface(IDirect3DSurface9 *ds) {
     if (ds_.get() == s) return D3D_OK;
     end_pass();
     ds_ = Ref<MtlSurface>(s);
+    pso_dirty_ = true;
+    dss_dirty_ = true;
     return D3D_OK;
 }
 HRESULT MtlDevice::GetDepthStencilSurface(IDirect3DSurface9 **pp) {
@@ -428,9 +443,28 @@ HRESULT MtlDevice::Clear(DWORD count, const D3DRECT *rects, DWORD flags, D3DCOLO
 // ---- state setters ---------------------------------------------------------------------------------------------------------------------------------
 HRESULT MtlDevice::SetRenderState(D3DRENDERSTATETYPE s, DWORD v) {
     if ((unsigned)s >= kNumRS) return D3DERR_INVALIDCALL;
-    st_.rs[s] = v;
-    if (s == D3DRS_ALPHAREF || s == D3DRS_ALPHAFUNC || s == D3DRS_ALPHATESTENABLE) ps_cver_++;
     note_state(SC_RENDER);
+    if (st_.rs[s] == v) return D3D_OK;
+    st_.rs[s] = v;
+    switch (s) {
+        case D3DRS_ALPHAREF: case D3DRS_ALPHAFUNC: case D3DRS_ALPHATESTENABLE:
+            ps_cver_++;
+            break;
+        case D3DRS_ALPHABLENDENABLE: case D3DRS_SRCBLEND: case D3DRS_DESTBLEND: case D3DRS_BLENDOP:
+        case D3DRS_SEPARATEALPHABLENDENABLE: case D3DRS_SRCBLENDALPHA: case D3DRS_DESTBLENDALPHA: case D3DRS_BLENDOPALPHA:
+        case D3DRS_COLORWRITEENABLE: case D3DRS_COLORWRITEENABLE1: case D3DRS_COLORWRITEENABLE2: case D3DRS_COLORWRITEENABLE3:
+        case D3DRS_SRGBWRITEENABLE:
+            pso_dirty_ = true;
+            break;
+        case D3DRS_ZENABLE: case D3DRS_ZWRITEENABLE: case D3DRS_ZFUNC:
+        case D3DRS_STENCILENABLE: case D3DRS_STENCILFAIL: case D3DRS_STENCILZFAIL: case D3DRS_STENCILPASS:
+        case D3DRS_STENCILFUNC: case D3DRS_STENCILMASK: case D3DRS_STENCILWRITEMASK:
+        case D3DRS_TWOSIDEDSTENCILMODE: case D3DRS_CCW_STENCILFAIL: case D3DRS_CCW_STENCILZFAIL:
+        case D3DRS_CCW_STENCILPASS: case D3DRS_CCW_STENCILFUNC:
+            dss_dirty_ = true;
+            break;
+        default: break;
+    }
     return D3D_OK;
 }
 HRESULT MtlDevice::GetRenderState(D3DRENDERSTATETYPE s, DWORD *v) {
@@ -441,8 +475,10 @@ HRESULT MtlDevice::GetRenderState(D3DRENDERSTATETYPE s, DWORD *v) {
 HRESULT MtlDevice::SetSamplerState(DWORD s, D3DSAMPLERSTATETYPE t, DWORD v) {
     int slot = sampler_slot(s);
     if (slot < 0 || (unsigned)t >= 14) return D3D_OK;
-    st_.ss[slot][t] = v;
     note_state(SC_SAMPLER);
+    if (st_.ss[slot][t] == v) return D3D_OK;
+    st_.ss[slot][t] = v;
+    smp_dirty_mask_ |= (1u << slot);
     return D3D_OK;
 }
 HRESULT MtlDevice::GetSamplerState(DWORD s, D3DSAMPLERSTATETYPE t, DWORD *v) {
@@ -454,9 +490,10 @@ HRESULT MtlDevice::GetSamplerState(DWORD s, D3DSAMPLERSTATETYPE t, DWORD *v) {
 HRESULT MtlDevice::SetTexture(DWORD s, IDirect3DBaseTexture9 *tex) {
     int slot = sampler_slot(s);
     if (slot < 0) return D3D_OK;
+    note_state(SC_TEXTURE);
+    if (st_.tex[slot].get() == tex) return D3D_OK;
     st_.tex[slot] = Ref<IDirect3DBaseTexture9>(tex);
     st_.texdata[slot] = tex_data_of(tex);
-    note_state(SC_TEXTURE);
     return D3D_OK;
 }
 HRESULT MtlDevice::GetTexture(DWORD s, IDirect3DBaseTexture9 **pp) {
@@ -491,9 +528,12 @@ HRESULT MtlDevice::GetClipPlane(DWORD i, float *p) {
 #define SET_CONST(NAME, STAGE_ARR, MAXREG, TYPE, CVER, CAT, ELEMS)                                                \
     HRESULT MtlDevice::NAME(UINT start, const TYPE *data, UINT count) {                                           \
         if (!data || start + count > (MAXREG)) return D3DERR_INVALIDCALL;                                         \
-        memcpy(&st_.c.STAGE_ARR[(size_t)start * (ELEMS)], data, (size_t)count * (ELEMS) * sizeof(TYPE));          \
-        CVER++;                                                                                                   \
         note_state(CAT);                                                                                          \
+        const size_t bytes = (size_t)count * (ELEMS) * sizeof(TYPE);                                              \
+        TYPE *dst = &st_.c.STAGE_ARR[(size_t)start * (ELEMS)];                                                    \
+        if (count <= 4 && memcmp(dst, data, bytes) == 0) return D3D_OK;                                           \
+        memcpy(dst, data, bytes);                                                                                 \
+        CVER++;                                                                                                   \
         return D3D_OK;                                                                                            \
     }
 #define GET_CONST(NAME, STAGE_ARR, MAXREG, TYPE, ELEMS)                                                           \
@@ -538,11 +578,13 @@ HRESULT MtlDevice::GetPixelShaderConstantB(UINT start, WINBOOL *data, UINT count
 
 HRESULT MtlDevice::SetStreamSource(UINT stream, IDirect3DVertexBuffer9 *vb, UINT offset, UINT stride) {
     if (stream >= 16) return D3DERR_INVALIDCALL;
+    note_state(SC_STREAMS);
     StreamBinding &b = st_.streams[stream];
+    if (b.vb.get() == vb && b.offset == offset && b.stride == stride) return D3D_OK;
+    if (b.stride != stride) pso_dirty_ = true;
     b.vb = Ref<MtlVertexBuffer>(static_cast<MtlVertexBuffer *>(vb));
     b.offset = offset;
     b.stride = stride;
-    note_state(SC_STREAMS);
     return D3D_OK;
 }
 HRESULT MtlDevice::GetStreamSource(UINT stream, IDirect3DVertexBuffer9 **pp, UINT *offset, UINT *stride) {
@@ -555,8 +597,10 @@ HRESULT MtlDevice::GetStreamSource(UINT stream, IDirect3DVertexBuffer9 **pp, UIN
 }
 HRESULT MtlDevice::SetStreamSourceFreq(UINT stream, UINT freq) {
     if (stream >= 16) return D3DERR_INVALIDCALL;
-    st_.streams[stream].freq = freq;
     note_state(SC_STREAMS);
+    if (st_.streams[stream].freq == freq) return D3D_OK;
+    st_.streams[stream].freq = freq;
+    pso_dirty_ = true;
     return D3D_OK;
 }
 HRESULT MtlDevice::GetStreamSourceFreq(UINT stream, UINT *freq) {
@@ -565,8 +609,9 @@ HRESULT MtlDevice::GetStreamSourceFreq(UINT stream, UINT *freq) {
     return D3D_OK;
 }
 HRESULT MtlDevice::SetIndices(IDirect3DIndexBuffer9 *ib) {
-    st_.ib = Ref<MtlIndexBuffer>(static_cast<MtlIndexBuffer *>(ib));
     note_state(SC_INDICES);
+    if (st_.ib.get() == ib) return D3D_OK;
+    st_.ib = Ref<MtlIndexBuffer>(static_cast<MtlIndexBuffer *>(ib));
     return D3D_OK;
 }
 HRESULT MtlDevice::GetIndices(IDirect3DIndexBuffer9 **pp) {
@@ -591,14 +636,14 @@ void MtlDevice::st_capture(DeviceState *dst, uint32_t cats) {
     if (cats & SC_SCISSOR) dst->scissor = st_.scissor;
 }
 void MtlDevice::st_apply(const DeviceState &src, uint32_t cats) {
-    if (cats & SC_RENDER) memcpy(st_.rs, src.rs, sizeof st_.rs);
-    if (cats & SC_SAMPLER) memcpy(st_.ss, src.ss, sizeof st_.ss);
+    if (cats & SC_RENDER) { memcpy(st_.rs, src.rs, sizeof st_.rs); pso_dirty_ = true; dss_dirty_ = true; ps_cver_++; }
+    if (cats & SC_SAMPLER) { memcpy(st_.ss, src.ss, sizeof st_.ss); smp_dirty_mask_ = (1u << kMaxSamplers) - 1; }
     if (cats & SC_TEXTURE) { for (int i = 0; i < kMaxSamplers; i++) { st_.tex[i] = src.tex[i]; st_.texdata[i] = src.texdata[i]; } }
-    if (cats & SC_STREAMS) for (int i = 0; i < 16; i++) st_.streams[i] = src.streams[i];
+    if (cats & SC_STREAMS) { for (int i = 0; i < 16; i++) st_.streams[i] = src.streams[i]; pso_dirty_ = true; }
     if (cats & SC_INDICES) st_.ib = src.ib;
-    if (cats & SC_DECL) { st_.decl = src.decl; st_.fvf = src.fvf; }
-    if (cats & SC_VS) { st_.vs = src.vs; vs_cver_++; }
-    if (cats & SC_PS) { st_.ps = src.ps; ps_cver_++; }
+    if (cats & SC_DECL) { st_.decl = src.decl; st_.fvf = src.fvf; pso_dirty_ = true; }
+    if (cats & SC_VS) { st_.vs = src.vs; vs_cver_++; pso_dirty_ = true; }
+    if (cats & SC_PS) { st_.ps = src.ps; ps_cver_++; pso_dirty_ = true; }
     if (cats & SC_VSCONST) { memcpy(st_.c.vsf, src.c.vsf, sizeof st_.c.vsf); memcpy(st_.c.vsi, src.c.vsi, sizeof st_.c.vsi); memcpy(st_.c.vsb, src.c.vsb, sizeof st_.c.vsb); vs_cver_++; }
     if (cats & SC_PSCONST) { memcpy(st_.c.psf, src.c.psf, sizeof st_.c.psf); memcpy(st_.c.psi, src.c.psi, sizeof st_.c.psi); memcpy(st_.c.psb, src.c.psb, sizeof st_.c.psb); ps_cver_++; }
     if (cats & SC_VIEWPORT) st_.vp = src.vp;

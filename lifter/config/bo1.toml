@@ -25,3 +25,112 @@ base = 0x400000
 name = "binkw32.dll"
 relpath = "binkw32.dll"
 base = 0x18000000
+
+# Statically linked MSVC memcpy/memmove in BlackOps.exe. The backward-copy path uses
+# `neg ecx; jmp [ecx*4+table]` which is a negative-index jump table; override to host memmove.
+[[override]]
+module = "BlackOps.exe"
+addr = 0x00965480
+pop = 0
+host = "ovr_memset"
+why = "static CRT memset"
+[[override]]
+module = "BlackOps.exe"
+addr = 0x00965750
+pop = 0
+host = "ovr_memmove"
+why = "static CRT memcpy/memmove"
+[[override]]
+module = "BlackOps.exe"
+addr = 0x00967760
+pop = 0
+host = "ovr_memmove"
+why = "static CRT memcpy/memmove"
+
+# Statically linked MSVC _CI* math wrappers in BlackOps.exe (take operands on caller's x87 stack).
+[[override]]
+module = "BlackOps.exe"
+addr = 0x00966040
+host = "__builtin_acos"
+kind = "x87_1"
+why = "static _CIacos"
+[[override]]
+module = "BlackOps.exe"
+addr = 0x00966c00
+host = "dish_ci_pow"
+kind = "x87_2"
+why = "static _CIpow"
+[[override]]
+module = "BlackOps.exe"
+addr = 0x0096739a
+host = "dish_ci_fmod"
+kind = "x87_2"
+why = "static _CIfmod"
+[[override]]
+module = "BlackOps.exe"
+addr = 0x00968640
+host = "__builtin_asin"
+kind = "x87_1"
+why = "static _CIasin"
+[[override]]
+module = "BlackOps.exe"
+addr = 0x0096dab0
+host = "__builtin_log"
+kind = "x87_1"
+why = "static _CIlog"
+[[override]]
+module = "BlackOps.exe"
+addr = 0x0096dbc0
+host = "__builtin_sqrt"
+kind = "x87_1"
+why = "static _CIsqrt"
+[[override]]
+module = "BlackOps.exe"
+addr = 0x0096dcc0
+host = "__builtin_log10"
+kind = "x87_1"
+why = "static _CIlog10"
+[[override]]
+module = "BlackOps.exe"
+addr = 0x0096de0c
+host = "__builtin_exp"
+kind = "x87_1"
+why = "static _CIexp"
+[[override]]
+module = "BlackOps.exe"
+addr = 0x0096e27a
+host = "dish_ci_atan2"
+kind = "x87_2"
+why = "static _CIatan2"
+[[override]]
+module = "BlackOps.exe"
+addr = 0x0096e2d0
+host = "__builtin_cos"
+kind = "x87_1"
+why = "static _CIcos"
+[[override]]
+module = "BlackOps.exe"
+addr = 0x0096e400
+host = "__builtin_sin"
+kind = "x87_1"
+why = "static _CIsin"
+[[override]]
+module = "BlackOps.exe"
+addr = 0x00971060
+host = "__builtin_tan"
+kind = "x87_1"
+why = "static _CItan"
+
+# Statically linked MSVC float->int helpers (located with tools/analysis/find_ftol.py).
+[[override]]
+module = "BlackOps.exe"
+addr = 0x00966a80
+host = "inline"
+kind = "x87_ftol32"
+why = "_ftol2_sse"
+[[override]]
+module = "BlackOps.exe"
+addr = 0x00966ab6
+host = "inline"
+kind = "x87_ftol64"
+why = "_ftol2"

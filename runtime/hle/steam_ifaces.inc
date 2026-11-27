@@ -38,7 +38,6 @@ static const SteamMethod k_User[] = {
     {"GetAvailableVoice", 12, SteamRet::U32},
     {"GetVoice", 36, SteamRet::U32},
     {"DecompressVoice", 24, SteamRet::U32},
-    {"GetVoiceOptimalSampleRate", 0, SteamRet::U32},
     {"GetAuthSessionTicket", 12, SteamRet::U32},
     {"BeginAuthSession", 16, SteamRet::U32},
     {"EndAuthSession", 8, SteamRet::Void},

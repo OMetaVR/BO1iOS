@@ -11,6 +11,10 @@ pub enum AV {
     Entry(Gpr),
     Delta(i32),
     Const(u32),
+    /// unknown, but may still be the entry value of these callee-saved registers (ext_bit mask): a join of Entry(g) with something
+    /// else. Behaves like Top, except that using it makes those registers inputs (an entry value copied into a register before a
+    /// loop and read through it inside the loop is an input like any other).
+    MaybeEntry(u8),
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -46,9 +50,16 @@ impl State {
 
 fn join_av(a: AV, b: AV) -> AV {
     if a == b {
-        a
-    } else {
-        AV::Top
+        return a;
+    }
+    let taint = |v: AV| match v {
+        AV::Entry(g) => ext_bit(g),
+        AV::MaybeEntry(m) => m,
+        _ => 0,
+    };
+    match taint(a) | taint(b) {
+        0 => AV::Top,
+        m => AV::MaybeEntry(m),
     }
 }
 
@@ -122,11 +133,15 @@ pub struct Analyzer<'a> {
     pub cur: std::cell::Cell<(u32, u32)>,
 }
 
+#[derive(Default)]
 struct Run {
     input_use: u8,
     reads_ret: bool,
     writes_ret: bool,
     stack_ok: bool,
+    saved_slots: Vec<(i32, Gpr)>,
+    restored_slots: Vec<(i32, Gpr)>,
+    last_ld_slot: Option<(Place, i32, Gpr)>,
 }
 
 impl<'a> Analyzer<'a> {
@@ -162,8 +177,10 @@ impl<'a> Analyzer<'a> {
         }
     }
     fn mark(run: &mut Run, v: AV) {
-        if let AV::Entry(g) = v {
-            run.input_use |= ext_bit(g);
+        match v {
+            AV::Entry(g) => run.input_use |= ext_bit(g),
+            AV::MaybeEntry(m) => run.input_use |= m,
+            _ => {}
         }
     }
     fn use_opnd(&self, run: &mut Run, st: &State, tm: &[AV], o: &Opnd) {
@@ -209,6 +226,13 @@ impl<'a> Analyzer<'a> {
             Op::Mov { ty, d, a } => {
                 let v = self.val(st, tm, a);
                 if *ty == Ty::I32 {
+                    if let (Place::Gpr(g), Opnd::P(src)) = (d, a) {
+                        if let Some((lp, k, lg)) = run.last_ld_slot {
+                            if lp == *src && lg == *g && !run.restored_slots.contains(&(k, lg)) {
+                                run.restored_slots.push((k, lg));
+                            }
+                        }
+                    }
                     self.setp(st, tm, d, v);
                 } else {
                     Self::mark(run, v);
@@ -318,9 +342,26 @@ impl<'a> Analyzer<'a> {
                     if *ty == Ty::I32 {
                         if let Some(sv) = st.slot_get(k) {
                             v = sv;
+                            if let AV::Entry(g) = sv {
+                                if *d == Place::Gpr(g) {
+                                    if !run.restored_slots.contains(&(k, g)) {
+                                        run.restored_slots.push((k, g));
+                                    }
+                                    run.last_ld_slot = None;
+                                } else {
+                                    run.last_ld_slot = Some((*d, k, g));
+                                }
+                            } else {
+                                run.last_ld_slot = None;
+                            }
+                        } else {
+                            run.last_ld_slot = None;
                         }
+                    } else {
+                        run.last_ld_slot = None;
                     }
                 } else {
+                    run.last_ld_slot = None;
                     self.use_mem(run, st, tm, m);
                 }
                 self.setp(st, tm, d, v);
@@ -340,6 +381,11 @@ impl<'a> Analyzer<'a> {
                             let is_save = matches!(val, AV::Entry(_));
                             if !is_save {
                                 st.arg_bytes += 4;
+                            }
+                        }
+                        if let AV::Entry(g) = val {
+                            if ext_bit(g) != 0 && !run.saved_slots.contains(&(k, g)) {
+                                run.saved_slots.push((k, g));
                             }
                         }
                         st.slot_set(k, val);
@@ -578,7 +624,7 @@ impl<'a> Analyzer<'a> {
         let mut ins: Vec<Option<State>> = vec![None; nb];
         ins[0] = Some(State::entry());
         let mut work = vec![0u32];
-        let mut run = Run { input_use: 0, reads_ret: false, writes_ret: false, stack_ok: true };
+        let mut run = Run { stack_ok: true, ..Default::default() };
         let mut tm: Vec<AV> = vec![AV::Top; func.tmp_ty.len()];
         let mut iters = 0usize;
         let mut mismatch = false;
@@ -628,7 +674,7 @@ impl<'a> Analyzer<'a> {
             }
         }
         // final pass: collect ret facts and annotate
-        let mut annot_run = Run { input_use: 0, reads_ret: false, writes_ret: false, stack_ok: true };
+        let mut annot_run = Run { stack_ok: true, ..Default::default() };
         // blocks from which a return / tail call is reachable (uses on noreturn-only paths do not make inputs)
         let mut reach_exit = vec![false; nb];
         for b in 0..nb {
@@ -650,6 +696,8 @@ impl<'a> Analyzer<'a> {
         }
         for b in 0..nb {
             let use_before = annot_run.input_use;
+            let saved_before = annot_run.saved_slots.len();
+            annot_run.last_ld_slot = None;
             let mut st = match &ins[b] {
                 Some(s) => s.clone(),
                 None => {
@@ -762,6 +810,14 @@ impl<'a> Analyzer<'a> {
             }
             if !reach_exit[b] {
                 annot_run.input_use = use_before;
+                annot_run.saved_slots.truncate(saved_before);
+            }
+        }
+        // Any entry callee-saved register stored to a stack slot that is never restored back to itself
+        // (e.g. `push esi; call _unlock_file; pop ecx; ret` in an MSVC __finally funclet) is a real input.
+        for &(k, g) in &annot_run.saved_slots {
+            if !annot_run.restored_slots.contains(&(k, g)) {
+                annot_run.input_use |= ext_bit(g);
             }
         }
         // consistency of returns

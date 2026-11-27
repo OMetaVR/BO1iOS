@@ -36,7 +36,7 @@ pub fn is_noise(m: Mnemonic) -> bool {
     use Mnemonic::*;
     matches!(
         m,
-        In | Out | Insb | Insw | Insd | Outsb | Outsw | Outsd | Hlt | Bound | Enter | Arpl | Daa | Das | Aaa | Aas | Aam | Aad | Lds | Les | Into | Salc | Iret | Iretd | Iretq | Retf | Pusha | Popa | Pushad | Popad | Sti | Cli | Int | Int1 | Sldt | Fbld | Fbstp | Loop | Loope | Loopne
+        In | Out | Insb | Insw | Insd | Outsb | Outsw | Outsd | Hlt | Bound | Enter | Arpl | Daa | Das | Aaa | Aas | Aam | Aad | Lds | Les | Into | Salc | Iret | Iretd | Iretq | Retf | Sti | Cli | Int | Int1 | Sldt | Fbld | Fbstp | Loop | Loope | Loopne
     )
 }
 
@@ -56,6 +56,7 @@ pub struct ExploreOut {
     pub calls: Vec<u32>,
     pub jmps: Vec<(u32, u32, bool)>, // site, target, conditional
     pub jts: Vec<JumpTable>,
+    pub imm_ptrs: Vec<u32>,
     pub unresolved_ind: Vec<u32>,
     pub invalid: Vec<u32>,
     pub noise: Vec<u32>,
@@ -80,15 +81,69 @@ impl<'a> Explorer<'a> {
         self.dec.decode()
     }
 
+    pub fn looks_like_entry(&mut self, va: u32) -> bool {
+        if !self.in_code(va) {
+            return false;
+        }
+        let b = self.img.bytes(va, 4).unwrap_or(&[]);
+        if b.is_empty() || b[0] == 0xcc || b[0] == 0x90 || b[0] == 0x00 {
+            return false;
+        }
+        let strong = b.starts_with(b"\x8b\xff") || b.starts_with(b"\x55\x8b\xec") || b.starts_with(b"\x6a\xff");
+        let boundary = (va & 0xf) == 0
+            || matches!(self.img.read8(va.wrapping_sub(1)), Some(0xcc | 0x90 | 0xc3 | 0x00))
+            || self.img.read8(va.wrapping_sub(3)) == Some(0xc2)
+            || self.img.read8(va.wrapping_sub(5)) == Some(0xe9);
+        if !strong && !boundary {
+            return false;
+        }
+        let ins = self.decode_at(va);
+        !ins.is_invalid() && !is_noise(ins.mnemonic())
+    }
+
     pub fn read_jump_table(&self, tbl: u32, max: usize) -> Vec<u32> {
         let mut out = Vec::new();
         let mut va = tbl;
-        while out.len() < max && self.reloc_set.contains(&va) {
+        let has_relocs = !self.reloc_set.is_empty();
+        while out.len() < max && (!has_relocs || self.reloc_set.contains(&va)) {
             match self.img.read32(va) {
                 Some(t) if self.in_code(t) => out.push(t),
                 _ => break,
             }
             va += 4;
+        }
+        out
+    }
+
+    /// A jump table in writable data that the code fills at run time (`mov dword [tbl + 4k], imm32`, e.g. 0x5097A0 in
+    /// BlackOps.exe builds an 8-entry table in .bss on first call). The file holds zeros there, so take the entries from
+    /// those stores: they must sit in the code just before the jmp, start at slot 0 and be contiguous.
+    fn stored_jump_table(&mut self, site: u32, tbl: u32) -> Vec<u32> {
+        const WINDOW: u32 = 0x400;
+        let lo = site.saturating_sub(WINDOW);
+        let mut cand: Vec<(u32, u32, u32)> = Vec::new(); // (insn va, slot, target)
+        if let Some(b) = self.img.bytes(lo, (site - lo) as usize) {
+            for o in 0..b.len().saturating_sub(9) {
+                if b[o] == 0xc7 && b[o + 1] == 0x05 {
+                    let d = u32::from_le_bytes([b[o + 2], b[o + 3], b[o + 4], b[o + 5]]);
+                    let imm = u32::from_le_bytes([b[o + 6], b[o + 7], b[o + 8], b[o + 9]]);
+                    if d >= tbl && (d - tbl) % 4 == 0 && (d - tbl) / 4 < 256 {
+                        cand.push((lo + o as u32, (d - tbl) / 4, imm));
+                    }
+                }
+            }
+        }
+        let mut slots: HashMap<u32, u32> = HashMap::new();
+        for (va, slot, imm) in cand {
+            // decode to make sure the bytes are that instruction and not the tail of another one
+            let ins = self.decode_at(va);
+            if self.in_code(imm) && ins.mnemonic() == Mnemonic::Mov && ins.len() == 10 && ins.memory_displacement32() == tbl + slot * 4 {
+                slots.insert(slot, imm);
+            }
+        }
+        let mut out = Vec::new();
+        while let Some(&t) = slots.get(&(out.len() as u32)) {
+            out.push(t);
         }
         out
     }
@@ -140,6 +195,16 @@ impl<'a> Explorer<'a> {
                 self.stamp[rva] = ep;
                 let len = i.len();
                 out.instrs.push((va, len as u8));
+                if self.reloc_set.is_empty() && matches!(i.mnemonic(), Mnemonic::Push | Mnemonic::Mov) {
+                    for opi in 0..i.op_count() {
+                        if i.op_kind(opi) == OpKind::Immediate32 {
+                            let v = i.immediate32();
+                            if self.in_code(v) {
+                                out.imm_ptrs.push(v);
+                            }
+                        }
+                    }
+                }
                 let nxt = va.wrapping_add(len as u32);
                 ring[rn % 10] = Some(i);
                 rn += 1;
@@ -192,7 +257,10 @@ impl<'a> Explorer<'a> {
                             && i.memory_base() == Register::None
                         {
                             let tbl = i.memory_displacement32();
-                            let run = self.read_jump_table(tbl, 8192);
+                            let mut run = self.read_jump_table(tbl, 8192);
+                            if run.is_empty() {
+                                run = self.stored_jump_table(va, tbl);
+                            }
                             if !run.is_empty() {
                                 let (n, bounded) = self.jt_bound(&ring, rn, &i, run.len());
                                 let tg: Vec<u32> = run[..n].to_vec();
@@ -341,16 +409,44 @@ pub fn discover(img: &Image, env: &FlowEnv, seeds: &Seeds, log: &mut dyn FnMut(S
     let mut add = |src: &mut HashMap<u32, u32>, e: u32, s: u32| {
         *src.entry(e).or_insert(0) |= s;
     };
-    // reloc-derived pointers into code
+    // reloc-derived pointers into code (or, for non-reloc PEs, aligned data pointers into code)
     let mut reloc_ptrs: Vec<(u32, u32)> = Vec::new(); // (site, target)
-    for &r in &img.relocs {
-        if let Some(v) = img.read32(r) {
-            if ex.in_code(v) && !seeds.not_entries.contains(&v) {
-                reloc_ptrs.push((r, v));
+    if !img.relocs.is_empty() {
+        for &r in &img.relocs {
+            if let Some(v) = img.read32(r) {
+                if ex.in_code(v) && !seeds.not_entries.contains(&v) {
+                    reloc_ptrs.push((r, v));
+                }
             }
         }
+        log(format!("reloc->code pointers: {}", reloc_ptrs.len()));
+    } else {
+        for s in &img.sections {
+            if img.is_exec_section(s) || matches!(s.name.as_str(), ".rsrc" | ".tls" | ".version") {
+                continue;
+            }
+            let len = s.raw_size.min(s.vsize) & !3;
+            let mut off = 0u32;
+            while off + 4 <= len {
+                let site = s.va + off;
+                if let Some(v) = img.read32(site) {
+                    let b0 = (v & 0xff) as u8;
+                    let b1 = ((v >> 8) & 0xff) as u8;
+                    let b2 = ((v >> 16) & 0xff) as u8;
+                    let ascii_tail = (v >> 24) == 0
+                        && (0x20..=0x7e).contains(&b0)
+                        && (0x20..=0x7e).contains(&b1)
+                        && (0x20..=0x7e).contains(&b2)
+                        && img.read8(site.wrapping_sub(1)).is_some_and(|p| (0x20..=0x7e).contains(&p));
+                    if !ascii_tail && ex.looks_like_entry(v) && !seeds.not_entries.contains(&v) {
+                        reloc_ptrs.push((site, v));
+                    }
+                }
+                off += 4;
+            }
+        }
+        log(format!("non-reloc data->code pointers: {}", reloc_ptrs.len()));
     }
-    log(format!("reloc->code pointers: {}", reloc_ptrs.len()));
     let mut base_entries: HashMap<u32, u32> = HashMap::new();
     if img.entry != 0 && ex.in_code(img.entry) {
         add(&mut base_entries, img.entry, SRC_ENTRYPOINT);
@@ -399,6 +495,16 @@ pub fn discover(img: &Image, env: &FlowEnv, seeds: &Seeds, log: &mut dyn FnMut(S
                     work.push(c);
                 } else {
                     *entries.get_mut(&c).unwrap() |= SRC_CALL;
+                }
+            }
+            for p in o.imm_ptrs {
+                if !seeds.not_entries.contains(&p) && !jt_slots.contains(&p) && ex.looks_like_entry(p) {
+                    if !entries.contains_key(&p) {
+                        entries.insert(p, SRC_RELOC_CODE);
+                        work.push(p);
+                    } else {
+                        *entries.get_mut(&p).unwrap() |= SRC_RELOC_CODE;
+                    }
                 }
             }
             for j in o.jts {

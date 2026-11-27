@@ -380,6 +380,55 @@ impl<'a> Lower<'a> {
                 self.emit(Op::SetDf(b));
                 Ctl::Next
             }
+            M::Pushad | M::Pusha => {
+                if i.code() == Code::Pushaw {
+                    let sp0 = self.read_reg(Register::SP);
+                    let esp = Place::Gpr(Gpr::Esp);
+                    let m_sp = |disp: i32| Mem { base: Some(esp), index: None, scale: 1, disp, fs: false, cls: MemCls::Local, aligned: false };
+                    self.emit(Op::Bin { op: BinOp::Sub, ty: Ty::I32, d: esp, a: Opnd::P(esp), b: Opnd::Imm(16) });
+                    let regs = [(Register::AX, 14), (Register::CX, 12), (Register::DX, 10), (Register::BX, 8), (Register::BP, 4), (Register::SI, 2), (Register::DI, 0)];
+                    for (r, d) in regs {
+                        let v = self.read_reg(r);
+                        self.emit(Op::St { ty: Ty::I16, m: m_sp(d), v });
+                    }
+                    self.emit(Op::St { ty: Ty::I16, m: m_sp(6), v: sp0 });
+                    return Ctl::Next;
+                }
+                let esp0 = self.tmp(Ty::I32);
+                self.mov_to(Ty::I32, esp0, self.gpr(Gpr::Esp));
+                for r in [Gpr::Eax, Gpr::Ecx, Gpr::Edx, Gpr::Ebx] {
+                    self.push32(self.gpr(r));
+                }
+                self.push32(Opnd::P(esp0));
+                for r in [Gpr::Ebp, Gpr::Esi, Gpr::Edi] {
+                    self.push32(self.gpr(r));
+                }
+                Ctl::Next
+            }
+            M::Popad | M::Popa => {
+                if i.code() == Code::Popaw {
+                    let esp = Place::Gpr(Gpr::Esp);
+                    let m_sp = |disp: i32| Mem { base: Some(esp), index: None, scale: 1, disp, fs: false, cls: MemCls::Local, aligned: false };
+                    let regs = [(Register::DI, 0), (Register::SI, 2), (Register::BP, 4), (Register::BX, 8), (Register::DX, 10), (Register::CX, 12), (Register::AX, 14)];
+                    for (r, d) in regs {
+                        let t = self.tmp(Ty::I16);
+                        self.emit(Op::Ld { ty: Ty::I16, d: t, m: m_sp(d) });
+                        self.write_reg(r, Opnd::P(t));
+                    }
+                    self.emit(Op::Bin { op: BinOp::Add, ty: Ty::I32, d: esp, a: Opnd::P(esp), b: Opnd::Imm(16) });
+                    return Ctl::Next;
+                }
+                for r in [Gpr::Edi, Gpr::Esi, Gpr::Ebp] {
+                    let v = self.pop32();
+                    self.mov_to(Ty::I32, Place::Gpr(r), v);
+                }
+                let _ = self.pop32(); // skip saved ESP
+                for r in [Gpr::Ebx, Gpr::Edx, Gpr::Ecx, Gpr::Eax] {
+                    let v = self.pop32();
+                    self.mov_to(Ty::I32, Place::Gpr(r), v);
+                }
+                Ctl::Next
+            }
             M::Leave => {
                 let esp = Place::Gpr(Gpr::Esp);
                 self.mov_to(Ty::I32, esp, self.gpr(Gpr::Ebp));
@@ -491,6 +540,7 @@ impl<'a> Lower<'a> {
             }
             M::Xadd => self.l_xadd(i, lock),
             M::Cmpxchg => self.l_cmpxchg(i),
+            M::Cmpxchg8b => self.l_cmpxchg8b(i),
             M::Lahf => {
                 let t = self.tmp(Ty::I32);
                 self.emit(Op::FlagsPack { d: t });
@@ -1198,6 +1248,34 @@ impl<'a> Lower<'a> {
         let r = self.bin(BinOp::Sub, ty, exp, Opnd::P(old));
         self.flagdef(FlagKind::Sub, ty, FL_ALL, exp, Opnd::P(old), r);
         self.write_reg(acc_reg, Opnd::P(old));
+        self.finish()
+    }
+
+    fn l_cmpxchg8b(&mut self, i: &Instruction) -> Ctl {
+        let mm = self.mem(i);
+        let eax = self.read_reg(Register::EAX);
+        let edx = self.read_reg(Register::EDX);
+        let ebx = self.read_reg(Register::EBX);
+        let ecx = self.read_reg(Register::ECX);
+        let eax64 = self.cast(CastKind::Zx, Ty::I32, Ty::I64, eax);
+        let edx64 = self.cast(CastKind::Zx, Ty::I32, Ty::I64, edx);
+        let edx_hi = self.bin(BinOp::Shl, Ty::I64, edx64, Opnd::Imm(32));
+        let exp = self.bin(BinOp::Or, Ty::I64, eax64, edx_hi);
+        let ebx64 = self.cast(CastKind::Zx, Ty::I32, Ty::I64, ebx);
+        let ecx64 = self.cast(CastKind::Zx, Ty::I32, Ty::I64, ecx);
+        let ecx_hi = self.bin(BinOp::Shl, Ty::I64, ecx64, Opnd::Imm(32));
+        let new = self.bin(BinOp::Or, Ty::I64, ebx64, ecx_hi);
+        let old = self.tmp(Ty::I64);
+        self.emit(Op::AtomicCas { ty: Ty::I64, old, m: mm, expected: exp, new });
+        let eq = self.cmp(Pred::Eq, Ty::I64, Opnd::P(old), exp);
+        let zf = self.cast(CastKind::Zx, Ty::I1, Ty::I32, eq);
+        let zf = self.bin(BinOp::Shl, Ty::I32, zf, Opnd::Imm(6));
+        self.flagdef_raw(FL_ZF, zf);
+        let lo = self.cast(CastKind::Trunc, Ty::I64, Ty::I32, Opnd::P(old));
+        let hi64 = self.bin(BinOp::Shr, Ty::I64, Opnd::P(old), Opnd::Imm(32));
+        let hi = self.cast(CastKind::Trunc, Ty::I64, Ty::I32, hi64);
+        self.write_reg(Register::EAX, lo);
+        self.write_reg(Register::EDX, hi);
         self.finish()
     }
 

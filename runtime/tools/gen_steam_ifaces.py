@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate runtime/hle/steam_ifaces.inc (vtable layouts of the Steamworks interfaces Dishonored uses) from Open Steamworks headers.
+"""Generate runtime/hle/steam_ifaces.inc (vtable layouts of the Steamworks interfaces the game uses) from Open Steamworks headers.
   mkdir -p private/ref/osw && cd private/ref/osw && for f in <names below>; do
       curl -sfLO "https://raw.githubusercontent.com/SteamRE/open-steamworks/master/Open%20Steamworks/$f.h"; done
   python3 -I runtime/tools/gen_steam_ifaces.py
@@ -14,6 +14,10 @@ IFACES = [('Utils', 'ISteamUtils005'), ('User', 'ISteamUser016'), ('Friends', 'I
 WIDE = {'CSteamID', 'CGameID', 'uint64', 'int64', 'double', 'SteamAPICall_t', 'SteamLeaderboard_t', 'SteamLeaderboardEntries_t', 'UGCHandle_t',
         'PublishedFileId_t', 'UGCFileWriteStreamHandle_t', 'ulonglong', 'ULONGLONG'}
 RET64 = WIDE - {'CSteamID', 'CGameID', 'double'}
+# Methods the header has but the game's build of the interface does not. Black Ops' ISteamUser016 has no GetVoiceOptimalSampleRate:
+# its call sites use slot 19 (+0x4C, 2 arguments) for RequestEncryptedAppTicket and slot 20 (+0x50, 3 arguments) for
+# GetEncryptedAppTicket (0x66b9d0, 0x48e0a1), one slot earlier than in this header.
+DROP = {'ISteamUser016': {'GetVoiceOptimalSampleRate'}}
 
 def arg_bytes(args):
     args = re.sub(r'=\s*[^,]+', '', args).strip()
@@ -59,6 +63,7 @@ for short, hdr in IFACES:
         m = re.match(r'virtual\s+(.+?)\s*(\b\w+)\s*\((.*)\)\s*(const\s*)?=\s*0\s*;', s)
         if m:
             meths.append((m.group(2), arg_bytes(m.group(3)), ret_kind(m.group(1))))
+    meths = [m for m in meths if m[0] not in DROP.get(hdr, ())]
     out.append('static const SteamMethod k_%s[] = {' % short)
     for n, b, k in meths: out.append('    {"%s", %d, SteamRet::%s},' % (n, b, k))
     out.append('};')

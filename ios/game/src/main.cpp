@@ -255,8 +255,83 @@ static void apply_settings(const std::string &dir) {
          getenv("DISH_FRAME_RATE_CAP") ? getenv("DISH_FRAME_RATE_CAP") : "auto");
 }
 
-static void sync_game_resolution(const std::string &) {
-    // BO1 config.cfg resolution sync can be added once config.cfg layout is verified on Linux.
+static void sync_game_resolution(const std::string &save_dir) {
+    // Keep BO1's players/config.cfg aligned with the Metal display mode and mobile-friendly defaults.
+    // Only modifies an existing config.cfg so first-launch default keybind generation stays intact.
+    const std::string cfg_path = save_dir + "/GameOverlay/players/config.cfg";
+    std::string text;
+    if (FILE *f = fopen(cfg_path.c_str(), "rb")) {
+        char buf[8192];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof buf, f)) > 0) text.append(buf, n);
+        fclose(f);
+    }
+    if (text.empty()) return;
+
+    int height = 720;
+    if (const char *e = getenv("DISH_METAL_INTERNAL_HEIGHT")) {
+        int h = atoi(e);
+        if (h >= 480 && h <= 1440) height = h;
+    }
+    double aspect = 16.0 / 9.0;
+    if (SDL_WasInit(SDL_INIT_VIDEO)) {
+        SDL_DisplayID id = SDL_GetPrimaryDisplay();
+        SDL_Rect r;
+        if (id && SDL_GetDisplayBounds(id, &r) && r.w > 0 && r.h > 0) {
+            aspect = (double)std::max(r.w, r.h) / std::min(r.w, r.h);
+        }
+    }
+    int width = ((int)(height * aspect + 0.5)) & ~1;
+    char mode_str[32];
+    snprintf(mode_str, sizeof mode_str, "%dx%d", width, height);
+
+    const std::pair<const char *, std::string> updates[] = {
+        {"r_mode", mode_str},
+        {"r_fullscreen", "1"},
+        {"r_aaSamples", "1"},
+        {"r_texFilterAnisoMax", "4"},
+        {"com_maxfps", "60"},
+        {"r_dof_enable", "0"},
+        {"gpad_enabled", "1"},
+    };
+    bool changed = false;
+    std::string out;
+    out.reserve(text.size() + 256);
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t nl = text.find('\n', pos);
+        size_t end = nl == std::string::npos ? text.size() : nl;
+        std::string line = text.substr(pos, end - pos);
+        bool has_cr = !line.empty() && line.back() == '\r';
+        if (has_cr) line.pop_back();
+        for (const auto &kv : updates) {
+            std::string prefix = std::string("seta ") + kv.first + " ";
+            if (line.rfind(prefix, 0) == 0) {
+                std::string want = prefix + "\"" + kv.second + "\"";
+                if (line != want) {
+                    line = want;
+                    changed = true;
+                }
+                break;
+            }
+        }
+        out += line;
+        if (has_cr) out += '\r';
+        if (nl != std::string::npos) out += '\n';
+        pos = nl == std::string::npos ? text.size() : nl + 1;
+    }
+    if (changed) {
+        std::string tmp = cfg_path + ".tmp";
+        if (FILE *f = fopen(tmp.c_str(), "wb")) {
+            bool ok = fwrite(out.data(), 1, out.size(), f) == out.size();
+            if (fclose(f) == 0 && ok) {
+                rename(tmp.c_str(), cfg_path.c_str());
+                LOGI(LC_CORE, "config.cfg synced: r_mode=%s, com_maxfps=60, r_aaSamples=1, gpad_enabled=1", mode_str);
+            } else {
+                remove(tmp.c_str());
+            }
+        }
+    }
 }
 
 int main(int argc, char **argv) {
@@ -304,7 +379,7 @@ int main(int argc, char **argv) {
     std::string frames_dir = paths.save_dir + "/frames";
     mkdir(frames_dir.c_str(), 0755);
     setenv("DISH_FRAME_DUMP", frames_dir.c_str(), 0);
-    setenv("DISH_FRAME_DUMP_EVERY", "15", 0);
+    setenv("DISH_FRAME_DUMP_EVERY", "30", 0);
     // and log every D3D9 call of one frame, usually in gameplay (render-target switches, viewports, sizes)
     setenv("DISH_D3D9_TRACE_FRAME", "9000", 0);
     // and a CPU profile of every thread from 200 to 320 s after launch (DishonoredData/profile.txt, tools/analysis/profile_report.py)

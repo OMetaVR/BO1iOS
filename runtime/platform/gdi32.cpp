@@ -226,6 +226,16 @@ uint32_t gdi_GetTextExtentPoint32W(uint32_t hdc, uint32_t str, int32_t n, uint32
     return 1;
 }
 uint32_t gdi_TextOutW(uint32_t, int32_t, int32_t, uint32_t, int32_t) { return 1; }
+uint32_t gdi_CreateFontA(int32_t h, int32_t, int32_t, int32_t, int32_t wt, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {
+    GObj o{GKind::Font};
+    o.font_height = h ? std::abs(h) : 16;
+    o.font_weight = wt;
+    return add(o);
+}
+uint32_t gdi_CreateSolidBrush(uint32_t) { GObj o{GKind::Brush}; return add(o); }
+uint32_t gdi_CreateDCA(uint32_t, uint32_t, uint32_t, uint32_t) { GObj o{GKind::Dc}; return add(o); }
+uint32_t gdi_SetDeviceGammaRamp(uint32_t, uint32_t) { return 1; }
+int32_t gdi_ExtEscape(uint32_t, int32_t, int32_t, uint32_t, int32_t, uint32_t) { return 0; }
 
 }  // namespace
 
@@ -237,6 +247,11 @@ HLE("gdi32.dll", "DeleteObject", Stdcall, gdi_DeleteObject);
 HLE("gdi32.dll", "SelectObject", Stdcall, gdi_SelectObject);
 HLE("gdi32.dll", "GetStockObject", Stdcall, gdi_GetStockObject);
 HLE("gdi32.dll", "CreateFontIndirectW", Stdcall, gdi_CreateFontIndirectW);
+HLE("gdi32.dll", "CreateFontA", Stdcall, gdi_CreateFontA);
+HLE("gdi32.dll", "CreateSolidBrush", Stdcall, gdi_CreateSolidBrush);
+HLE("gdi32.dll", "CreateDCA", Stdcall, gdi_CreateDCA);
+HLE("gdi32.dll", "SetDeviceGammaRamp", Stdcall, gdi_SetDeviceGammaRamp);
+HLE("gdi32.dll", "ExtEscape", Stdcall, gdi_ExtEscape);
 HLE("gdi32.dll", "GetObjectW", Stdcall, gdi_GetObjectW);
 HLE("gdi32.dll", "GetDeviceCaps", Stdcall, gdi_GetDeviceCaps);
 HLE("gdi32.dll", "SetBkColor", Stdcall, gdi_SetBkColor);

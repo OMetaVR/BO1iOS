@@ -19,7 +19,7 @@ def served_files():
 def page():
     links = "".join(f'<p><a href="/{html.escape(n)}">Download {html.escape(n)}</a></p>' for n in served_files())
     return f"""<!doctype html><meta name=viewport content="width=device-width,initial-scale=1">
-<h2>Dishonored iOS dev drop</h2>{links}
+<h2>Black Ops iOS dev drop</h2>{links}
 <form method=post action=/upload enctype=multipart/form-data>
 <p>Send results back:</p><input type=file name=f multiple><button>Upload</button></form>"""
 

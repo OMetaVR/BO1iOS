@@ -870,6 +870,23 @@ static uint32_t u32_RegisterWindowMessage(uint32_t name) {
     if (it != msgs.end()) return it->second;
     return msgs[n] = next++;
 }
+static uint32_t u32_RegisterWindowMessageA(uint32_t name) {
+    static std::map<std::string, uint32_t> msgs;
+    static uint32_t next = 0xC100;
+    std::lock_guard<std::mutex> lk(g_mu);
+    std::string n = lower_utf8(read_astr_utf8(name));
+    auto it = msgs.find(n);
+    if (it != msgs.end()) return it->second;
+    return msgs[n] = next++;
+}
+static uint32_t u32_CloseWindow(uint32_t) { return 1; }
+static uint32_t u32_EnumThreadWindows(const HleCtx &c, uint32_t tid, uint32_t cb, uint32_t lp) {
+    if (!cb) return 0;
+    for (auto &w : all_windows()) {
+        if (w->tid == tid && !guest_invoke_from(c.esp, cb, Conv::Stdcall, w->hwnd, lp)) return 0;
+    }
+    return 1;
+}
 static uint32_t u32_InSendMessage() { return 0; }
 
 // ---- timers ------------------------------------------------------------------------------------------------------
@@ -1303,6 +1320,9 @@ HLE("user32.dll", "DefWindowProcA", Stdcall, win::u32_DefWindowProc);
 HLE("user32.dll", "CallWindowProcW", Stdcall, win::u32_CallWindowProc);
 HLE("user32.dll", "CallWindowProcA", Stdcall, win::u32_CallWindowProc);
 HLE("user32.dll", "RegisterWindowMessageW", Stdcall, win::u32_RegisterWindowMessage);
+HLE("user32.dll", "RegisterWindowMessageA", Stdcall, win::u32_RegisterWindowMessageA);
+HLE("user32.dll", "CloseWindow", Stdcall, win::u32_CloseWindow);
+HLE("user32.dll", "EnumThreadWindows", Stdcall, win::u32_EnumThreadWindows);
 HLE("user32.dll", "InSendMessage", Stdcall, win::u32_InSendMessage);
 HLE("user32.dll", "SetTimer", Stdcall, win::u32_SetTimer);
 HLE("user32.dll", "KillTimer", Stdcall, win::u32_KillTimer);

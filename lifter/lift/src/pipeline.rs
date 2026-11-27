@@ -42,6 +42,15 @@ pub struct Facts {
     pub pop_dynamic: bool,
     /// instruction categories present (CAT_* bits)
     pub cats: u32,
+    /// vector registers (xmm0-7, mm0-7 as bits 0..15) written directly by this function
+    pub vr_def_local: u16,
+    /// vector registers live on entry (low lane, upper lanes)
+    pub vr_in_lo: u16,
+    pub vr_in_hi: u16,
+    /// `(callee, lo_mask, hi_mask)` vector registers live after a direct call that `callee` may write
+    pub vr_demand: Vec<(u32, u16, u16)>,
+    /// vector registers live after any indirect call in this function
+    pub vr_demand_indirect: u16,
 }
 
 /// functions replaced by a native host symbol have no lifted body
@@ -186,6 +195,7 @@ pub fn compute_facts(ctx: &LiftCtx, sigs: &HashMap<u32, Sig>, mi: usize, entry: 
     for b in &f.blocks {
         for i in &b.insts {
             fa.cats |= op_cats(&i.op);
+            i.op.visit_defs(&mut |p| fa.vr_def_local |= crate::emit::vr_bit(&p));
         }
         match &b.term {
             Term::Switch { .. } => fa.cats |= CAT_SWITCH,
@@ -240,6 +250,34 @@ pub fn compute_facts(ctx: &LiftCtx, sigs: &HashMap<u32, Sig>, mi: usize, entry: 
                 }
             }
         }
+        // exact vector-register backward liveness (xmm0-7, mm0-7)
+        let (me_vr_out_lo, me_vr_out_hi) = sigs.get(&entry).map_or((0, 0), |s| (s.vr_out_lo, s.vr_out_hi));
+        let callee_vr = |t: &CallTarget| -> Option<(u16, u16, u16)> {
+            match t {
+                CallTarget::Direct(a) => {
+                    if ctx.overrides.get(a).map_or(false, |o| o.kind == OvrKind::GuestFn) {
+                        Some((0, 0, 0))
+                    } else {
+                        let s = sigs.get(a).cloned().unwrap_or_default();
+                        Some((s.vr_in_lo, s.vr_in_hi, s.vr_written))
+                    }
+                }
+                CallTarget::Hle(_) => Some((0, 0, 0)),
+                CallTarget::Indirect(_) => None,
+            }
+        };
+        // Pass 1 (me_vr_out = 0): true vector arguments read by this function (never tainted by vr_out pass-through).
+        let vrl_arg = liveness::vr_liveness(f, 0, 0, &callee_vr);
+        fa.vr_in_lo = vrl_arg.entry_live_lo;
+        fa.vr_in_hi = vrl_arg.entry_live_hi;
+        // Pass 2 (with me_vr_out): vector outputs demanded from callees (including values returned through this function).
+        let vrl_dem = if (me_vr_out_lo | me_vr_out_hi) == 0 {
+            vrl_arg
+        } else {
+            liveness::vr_liveness(f, me_vr_out_lo, me_vr_out_hi, &callee_vr)
+        };
+        fa.vr_demand = vrl_dem.direct_demand;
+        fa.vr_demand_indirect = vrl_dem.indirect_demand;
     }
     fa
 }
@@ -328,9 +366,95 @@ fn derive_sigs(ctx: &LiftCtx, facts: &HashMap<u32, Facts>) -> HashMap<u32, Sig> 
             }
         }
     }
+    // vector registers written (directly or via callees/tails)
+    let mut vr_written: HashMap<u32, u16> = facts
+        .iter()
+        .map(|(a, f)| (*a, f.vr_def_local | if f.n_indirect_calls > 0 { 0xFFFF } else { 0 }))
+        .collect();
+    let callee_vr_wr = |c: u32, wr: &HashMap<u32, u16>| -> u16 {
+        match ctx.overrides.get(&c) {
+            Some(o) if o.kind == OvrKind::GuestFn => 0,
+            _ => wr.get(&c).copied().unwrap_or(0),
+        }
+    };
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (a, f) in facts {
+            let cur = vr_written[a];
+            let mut nw = cur;
+            for &c in &f.calls {
+                nw |= callee_vr_wr(c, &vr_written);
+            }
+            for t in &f.tails {
+                match t {
+                    CallTarget::Direct(c) => nw |= callee_vr_wr(*c, &vr_written),
+                    CallTarget::Hle(_) => {}
+                    CallTarget::Indirect(_) => nw = 0xFFFF,
+                }
+            }
+            if nw != cur {
+                vr_written.insert(*a, nw);
+                changed = true;
+            }
+        }
+    }
+    // vector registers demanded on return (from direct callers and tail-calling parents).
+    // Standard x86-32 indirect calls (vtables, function pointers, COM) never return values in XMM
+    // registers (verified: 0/22341 functions read XMM directly after an indirect call in round 1).
+    let mut vr_out_lo: HashMap<u32, u16> = facts.keys().map(|&a| (a, 0u16)).collect();
+    let mut vr_out_hi: HashMap<u32, u16> = facts.keys().map(|&a| (a, 0u16)).collect();
+    for f in facts.values() {
+        for &(c, dlo, dhi) in &f.vr_demand {
+            if let Some(&cwr) = vr_written.get(&c) {
+                if let Some(slot) = vr_out_lo.get_mut(&c) {
+                    *slot |= dlo & cwr;
+                }
+                if let Some(slot) = vr_out_hi.get_mut(&c) {
+                    *slot |= dhi & cwr;
+                }
+            }
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (a, f) in facts {
+            let alo = vr_out_lo[a];
+            let ahi = vr_out_hi[a];
+            if (alo | ahi) == 0 {
+                continue;
+            }
+            for t in &f.tails {
+                if let CallTarget::Direct(c) = t {
+                    if let Some(&cwr) = vr_written.get(c) {
+                        if let Some(slot) = vr_out_lo.get_mut(c) {
+                            let nw = *slot | (alo & cwr);
+                            if nw != *slot {
+                                *slot = nw;
+                                changed = true;
+                            }
+                        }
+                        if let Some(slot) = vr_out_hi.get_mut(c) {
+                            let nw = *slot | (ahi & cwr);
+                            if nw != *slot {
+                                *slot = nw;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     let mut sigs = HashMap::new();
     for (a, f) in facts {
         let mut s = Sig::default();
+        s.vr_in_lo = f.vr_in_lo;
+        s.vr_in_hi = f.vr_in_hi;
+        s.vr_out_lo = vr_out_lo[a];
+        s.vr_out_hi = vr_out_hi[a];
+        s.vr_written = vr_written[a];
         s.pop = match pop[a] {
             P::Known(n) => Some(n),
             P::Unset => Some(0),
@@ -450,7 +574,17 @@ pub fn analyze_program(ctx: &mut LiftCtx, log: &mut dyn FnMut(String)) -> Analys
             let old = sigs.get(a);
             let diff = match old {
                 None => true,
-                Some(o) => o.pop != s.pop || o.ext_in != s.ext_in || (o.ext_out & 15) != (s.ext_out & 15) || o.ecx_in != s.ecx_in,
+                Some(o) => {
+                    o.pop != s.pop
+                        || o.ext_in != s.ext_in
+                        || (o.ext_out & 15) != (s.ext_out & 15)
+                        || o.ecx_in != s.ecx_in
+                        || o.vr_in_lo != s.vr_in_lo
+                        || o.vr_in_hi != s.vr_in_hi
+                        || o.vr_out_lo != s.vr_out_lo
+                        || o.vr_out_hi != s.vr_out_hi
+                        || o.vr_written != s.vr_written
+                }
             };
             if diff {
                 changed.insert(*a);
@@ -458,7 +592,7 @@ pub fn analyze_program(ctx: &mut LiftCtx, log: &mut dyn FnMut(String)) -> Analys
         }
         log(format!("round {rounds}: analysed {n_todo} in {:.1}s, {} signatures changed", t.elapsed().as_secs_f32(), changed.len()));
         sigs = new_sigs;
-        if changed.is_empty() || rounds >= 10 {
+        if changed.is_empty() || rounds >= 24 {
             break;
         }
         todo = all
@@ -468,6 +602,9 @@ pub fn analyze_program(ctx: &mut LiftCtx, log: &mut dyn FnMut(String)) -> Analys
                 if skip_body(ctx, *a) {
                     return false;
                 }
+                if changed.contains(a) {
+                    return true;
+                }
                 let f = &facts[a];
                 f.calls.iter().any(|c| changed.contains(c)) || f.tails.iter().any(|t| matches!(t, CallTarget::Direct(c) if changed.contains(c)))
             })
@@ -476,6 +613,13 @@ pub fn analyze_program(ctx: &mut LiftCtx, log: &mut dyn FnMut(String)) -> Analys
             break;
         }
     }
+    let n_vr_in = sigs.values().filter(|s| s.vr_in() != 0).count();
+    let n_vr_out = sigs.values().filter(|s| s.vr_out() != 0).count();
+    let ind_out = facts.values().fold(0u16, |acc, f| acc | f.vr_demand_indirect);
+    log(format!(
+        "vector liveness: {} funcs with vr_in, {} with vr_out, indirect_vr_out={:#06x}",
+        n_vr_in, n_vr_out, ind_out
+    ));
     Analysis { facts, sigs, inline, auto_noreturn: auto, rounds }
 }
 
@@ -505,7 +649,24 @@ pub fn emit_one(ctx: &LiftCtx, an: &Analysis, mi: usize, entry: u32, trace: bool
     let plan = flags::plan(&built.func);
     let tab = SigTab { ctx, sigs: &an.sigs };
     let me = an.sigs.get(&entry).cloned().unwrap_or_default();
+    let callee_vr = |t: &CallTarget| -> Option<(u16, u16, u16)> {
+        match t {
+            CallTarget::Direct(a) => {
+                if ctx.overrides.get(a).map_or(false, |o| o.kind == OvrKind::GuestFn) {
+                    Some((0, 0, 0))
+                } else {
+                    let s = an.sigs.get(a).cloned().unwrap_or_default();
+                    Some((s.vr_in_lo, s.vr_in_hi, s.vr_written))
+                }
+            }
+            CallTarget::Hle(_) => Some((0, 0, 0)),
+            CallTarget::Indirect(_) => None,
+        }
+    };
+    let vrl = liveness::vr_liveness(&built.func, me.vr_out_lo, me.vr_out_hi, &callee_vr);
     let mut em = Emitter::new(&built.func, &plan, &abs, me, &tab);
+    em.vr_entry_load = vrl.entry_live_lo | vrl.entry_live_hi;
+    em.vr_live_after = vrl.live_after_calls;
     em.trace = trace;
     let text = em.emit_function();
     let mut traps = Vec::new();
