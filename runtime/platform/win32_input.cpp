@@ -1,14 +1,38 @@
 // user32: keyboard/mouse state, cursor, display and monitor enumeration, metrics, timers' neighbours, dialogs and misc.
 #include "win_internal.h"
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
 #include "dish/call.h"
 #include "dish/hle.h"
 #include "dish/log.h"
 #include "dish/mainthread.h"
 #include "dish/thread.h"
 #include "dish/util.h"
+#include <algorithm>
 #include <cstring>
 
 namespace dish {
+namespace win {
+std::atomic<uint64_t> g_get_cursor_seq{0};
+std::atomic<uint64_t> g_last_set_cursor_seq{0};
+std::atomic<uint64_t> g_last_hide_cursor_seq{0};
+std::atomic<int32_t> g_touch_rel_dx{0}, g_touch_rel_dy{0};
+std::atomic<int> g_dinput_relative_users{0};
+
+bool touch_camera_mode_active() {
+    if (g_dinput_relative_users.load(std::memory_order_relaxed) > 0) return true;
+    uint64_t seq = g_get_cursor_seq.load(std::memory_order_relaxed);
+    if (seq == 0) return false;
+    uint64_t hide_seq = g_last_hide_cursor_seq.load(std::memory_order_relaxed);
+    uint64_t set_seq = g_last_set_cursor_seq.load(std::memory_order_relaxed);
+    // In camera mode BO1 calls ShowCursor(0) every frame inside CL_MouseEvent and SetCursorPos(center) on motion.
+    // In menu mode BO1 calls GetCursorPos every frame without calling ShowCursor(0) or SetCursorPos.
+    if (hide_seq && seq >= hide_seq && (seq - hide_seq) <= 3) return true;
+    if (set_seq && seq >= set_seq && (seq - set_seq) <= 3) return true;
+    return false;
+}
+}  // namespace win
 using namespace win;
 namespace {
 
@@ -65,21 +89,60 @@ bool g_clipped = false;
 std::mutex g_cur_mu;
 
 int32_t u32_ShowCursor(uint32_t show) {
+    int32_t prev = g_show_count.load(std::memory_order_relaxed);
     int32_t c = show ? ++g_show_count : --g_show_count;
-    on_main([&] { if (c >= 0) SDL_ShowCursor(); else SDL_HideCursor(); });
+    if (!show) g_last_hide_cursor_seq.store(g_get_cursor_seq.load(std::memory_order_relaxed), std::memory_order_relaxed);
+#if !(defined(__APPLE__) && TARGET_OS_IPHONE)
+    if ((prev >= 0) != (c >= 0)) {
+        on_main([&] { if (c >= 0) SDL_ShowCursor(); else SDL_HideCursor(); });
+    }
+#else
+    (void)prev;
+#endif
     return c;
 }
 uint32_t u32_SetCursor(uint32_t h) { return g_cursor_handle.exchange(h); }
 uint32_t u32_GetCursor() { return g_cursor_handle.load(); }
 uint32_t u32_GetCursorPos(uint32_t p) {
-    wr32(p, (uint32_t)g_cursor_x.load(std::memory_order_relaxed));
-    wr32(p + 4, (uint32_t)g_cursor_y.load(std::memory_order_relaxed));
+    g_get_cursor_seq.fetch_add(1, std::memory_order_relaxed);
+    int32_t rdx = g_touch_rel_dx.exchange(0, std::memory_order_relaxed);
+    int32_t rdy = g_touch_rel_dy.exchange(0, std::memory_order_relaxed);
+    int32_t x = g_cursor_x.load(std::memory_order_relaxed);
+    int32_t y = g_cursor_y.load(std::memory_order_relaxed);
+    if (rdx || rdy) {
+        x += rdx;
+        y += rdy;
+        WinRef w = get_window(g_focus.load() ? g_focus.load() : platform_main_hwnd());
+        if (w && w->w > 8 && w->h > 8) {
+            x = std::clamp(x, w->x + 4, w->x + w->w - 5);
+            y = std::clamp(y, w->y + 4, w->y + w->h - 5);
+        }
+        g_cursor_x.store(x, std::memory_order_relaxed);
+        g_cursor_y.store(y, std::memory_order_relaxed);
+    }
+    wr32(p, (uint32_t)x);
+    wr32(p + 4, (uint32_t)y);
     return 1;
 }
 uint32_t u32_SetCursorPos(int32_t x, int32_t y) {
-    g_cursor_x = x; g_cursor_y = y;
+    g_cursor_x.store(x, std::memory_order_relaxed);
+    g_cursor_y.store(y, std::memory_order_relaxed);
+    g_last_set_cursor_seq.store(g_get_cursor_seq.load(std::memory_order_relaxed), std::memory_order_relaxed);
+#if !(defined(__APPLE__) && TARGET_OS_IPHONE)
     WinRef w = get_window(g_focus.load());
-    if (w && w->sdl) on_main([&] { SDL_WarpMouseInWindow(w->sdl, (float)(x - w->x - w->cl_left), (float)(y - w->y - w->cl_top)); });
+    if (w && w->sdl) {
+        on_main([&] {
+            int sw = 0, sh = 0;
+            float sx = (float)(x - w->x - w->cl_left);
+            float sy = (float)(y - w->y - w->cl_top);
+            if (SDL_GetWindowSize(w->sdl, &sw, &sh) && sw > 0 && sh > 0 && w->cx > 0 && w->cy > 0) {
+                sx *= (float)sw / (float)w->cx;
+                sy *= (float)sh / (float)w->cy;
+            }
+            SDL_WarpMouseInWindow(w->sdl, sx, sy);
+        });
+    }
+#endif
     return 1;
 }
 uint32_t u32_GetCursorInfo(uint32_t p) {

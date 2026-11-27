@@ -658,27 +658,26 @@ void ShaderCommon::start(MtlDevice *d, const uint32_t *code, bool pixel) {
     if (n == 0) { error = "no END token"; state = 2; return; }
     bytecode.assign(code, code + n);
     content_hash = shader_content_hash(bytecode.data(), bytecode.size());
-    record_shader(content_hash, pixel, bytecode);
     group = dispatch_group_create();
-    dispatch_group_enter(group);
     stats().shaders_created++;
-    stats().shaders_pending++;
-    dispatch_async(d->compile_queue(), ^{
-        int expect = 0;
-        if (state.compare_exchange_strong(expect, 3)) compile();
-        dispatch_group_leave(group);
-    });
+    // Lazy compilation on first draw (prioritize() / wait()): BO1 creates ~2700 shaders at boot
+    // of which ~90% are never drawn; eagerly compiling all of them saturated Metal for 6+ minutes.
 }
 
 void ShaderCommon::prioritize() {
     if (state.load(std::memory_order_acquire) != 0 || prioritized.exchange(true)) return;
+    stats().shaders_pending++;
+    dispatch_group_enter(group);
     dispatch_async(dev->urgent_compile_queue(), ^{   // bounded: a global queue spawned a thread per waiting compile
         int expect = 0;
         if (state.compare_exchange_strong(expect, 3)) compile();
+        else stats().shaders_pending--;
+        dispatch_group_leave(group);
     });
 }
 
 void ShaderCommon::compile() {
+    record_shader(content_hash, is_pixel, bytecode);
     id<MTLDevice> md = dev->mdev();
     const std::string cache_dir = options().cache_dir;
     std::string err;
@@ -712,14 +711,17 @@ bool ShaderCommon::wait() {
     int s = state.load(std::memory_order_acquire);
     if (s == 0) {   // not started yet: compile it here rather than queue behind the others
         int expect = 0;
-        if (state.compare_exchange_strong(expect, 3)) compile();
+        if (state.compare_exchange_strong(expect, 3)) {
+            stats().shaders_pending++;
+            compile();
+        }
         s = state.load(std::memory_order_acquire);
     }
     if (s == 3 && group) {
         dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
         s = state.load(std::memory_order_acquire);
     }
-    while (s == 3) { usleep(200); s = state.load(std::memory_order_acquire); }   // a prioritized compile outside the group
+    while (s == 3) { usleep(200); s = state.load(std::memory_order_acquire); }
     return s == 1;
 }
 

@@ -351,6 +351,7 @@ int main(int argc, char **argv) {
     SDL_SetHint(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE, "0");   // the import window is destroyed before the guest creates its own
     SDL_SetHint(SDL_HINT_IOS_HIDE_HOME_INDICATOR, "2");
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");   // controller input must not depend on SDL focus tracking
+    SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");   // runtime routes SDL_EVENT_FINGER_* directly for menu taps + FPS camera look
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_GAMEPAD)) {
         fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
         return 1;
@@ -399,6 +400,7 @@ int main(int argc, char **argv) {
             else if (e.type == SDL_EVENT_FINGER_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_DOWN) tapped = true;
         }
         if (launched) {
+            platform_tick_touch();
             mainthread_pump(0);
             if (run.done && !screen.is_open()) {
                 pthread_join(guest_thread, nullptr);

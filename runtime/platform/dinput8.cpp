@@ -60,6 +60,7 @@ GuestRet ud_AddRef(uint32_t esp, uint32_t, uint32_t, uint32_t) { return guest_re
 GuestRet ud_Release(uint32_t esp, uint32_t, uint32_t, uint32_t) { return guest_ret(com_release(ARG(0)), 0, 4); }
 
 void set_relative(DiDevice *d, bool on) {
+    win::g_dinput_relative_users.store(on ? 1 : 0, std::memory_order_relaxed);
     win::WinRef w = win::get_window(d->hwnd ? d->hwnd : platform_main_hwnd());
     if (!w || !w->sdl) return;
     mainthread_call([&] { SDL_SetWindowRelativeMouseMode(w->sdl, on); });

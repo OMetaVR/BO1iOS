@@ -86,5 +86,9 @@ int set1_scan_to_vk(int scan, bool extended);
 // input helpers
 void set_focus_window(uint32_t hwnd);
 extern std::atomic<uint32_t> g_focus, g_active, g_capture;
+extern std::atomic<uint64_t> g_get_cursor_seq, g_last_set_cursor_seq, g_last_hide_cursor_seq;
+extern std::atomic<int32_t> g_touch_rel_dx, g_touch_rel_dy;
+extern std::atomic<int> g_dinput_relative_users;
+bool touch_camera_mode_active();
 
 }  // namespace dish::win

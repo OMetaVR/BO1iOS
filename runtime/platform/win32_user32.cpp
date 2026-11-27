@@ -14,6 +14,7 @@
 #include "dish/util.h"
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <vector>
 #include <string>
@@ -996,6 +997,12 @@ static void route_key(const SDL_Event &e, const WinRef &w) {
     }
 }
 static void route_mouse(const SDL_Event &e, const WinRef &w) {
+    // Touch input is handled directly in route_touch() so menu taps and FPS camera drags never fight SDL's touch-to-mouse synthesis.
+    if ((e.type == SDL_EVENT_MOUSE_MOTION && e.motion.which == SDL_TOUCH_MOUSEID) ||
+        ((e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_UP) && e.button.which == SDL_TOUCH_MOUSEID) ||
+        (e.type == SDL_EVENT_MOUSE_WHEEL && e.wheel.which == SDL_TOUCH_MOUSEID)) {
+        return;
+    }
     uint32_t target = w->hwnd;
     // SDL reports window coordinates; the guest window may have another client size (the iOS virtual desktop: points vs 720p)
     float fx = 1.0f, fy = 1.0f;
@@ -1008,7 +1015,10 @@ static void route_mouse(const SDL_Event &e, const WinRef &w) {
     }
     SDL_Event se = e;
     switch (se.type) {
-        case SDL_EVENT_MOUSE_MOTION: se.motion.x *= fx; se.motion.y *= fy; break;
+        case SDL_EVENT_MOUSE_MOTION:
+            se.motion.x *= fx; se.motion.y *= fy;
+            se.motion.xrel *= fx; se.motion.yrel *= fy;
+            break;
         case SDL_EVENT_MOUSE_BUTTON_DOWN: case SDL_EVENT_MOUSE_BUTTON_UP: se.button.x *= fx; se.button.y *= fy; break;
         default: break;
     }
@@ -1062,6 +1072,372 @@ static void route_text(const SDL_Event &e, const WinRef &w) {
     for (char16_t c : u) post_to_window(target, WM_CHAR, c, 1);
 }
 
+// ---- direct multi-touch input (menu cursor + FPS camera look + virtual WASD) -----------------------------------------
+namespace {
+struct TouchState {
+    bool was_camera = false;
+
+    // Menu mode: single finger moves cursor directly; button down is delayed slightly (35 ms) so the game's
+    // per-frame IN_MouseMove -> UI_MouseEvent registers hover at the tapped button BEFORE WM_LBUTTONDOWN arrives.
+    bool menu_active = false;
+    SDL_FingerID menu_finger = 0;
+    uint64_t menu_down_ms = 0, menu_press_ms = 0;
+    bool menu_pressed = false;
+    int menu_x = 0, menu_y = 0;
+
+    // Pending synthetic mouse click (stage 1 = waiting to send DOWN, stage 2 = waiting to send UP)
+    int click_stage = 0;
+    uint64_t click_at_ms = 0;
+    int click_x = 0, click_y = 0;
+    uint32_t click_hwnd = 0;
+
+    // Pending synthetic key tap release (F interact / Escape pause)
+    bool key_tap_active = false;
+    SDL_Scancode key_tap_sc = SDL_SCANCODE_UNKNOWN;
+    uint64_t key_tap_up_ms = 0;
+    uint32_t key_tap_hwnd = 0;
+
+    // Camera / gameplay mode: right side = smooth relative look (tap = fire, double-tap-hold = auto-fire)
+    bool look_active = false;
+    bool look_firing = false;
+    SDL_FingerID look_finger = 0;
+    uint64_t look_down_ms = 0, last_look_tap_ms = 0;
+    float look_moved = 0.0f, look_rem_x = 0.0f, look_rem_y = 0.0f;
+
+    // Camera / gameplay mode: left side = virtual WASD thumbstick (quick tap = F interact)
+    bool move_active = false;
+    SDL_FingerID move_finger = 0;
+    uint64_t move_down_ms = 0;
+    float move_origin_x = 0.0f, move_origin_y = 0.0f, move_moved = 0.0f;
+    bool held_w = false, held_a = false, held_s = false, held_d = false;
+
+    // Two-finger quick tap in camera mode -> Escape (pause / open menu)
+    bool two_finger_armed = false;
+    uint64_t two_finger_ms = 0;
+    int two_finger_lifted = 0;
+};
+TouchState g_touch;
+
+void touch_emit_key(const WinRef &w, SDL_Scancode sc, bool down) {
+    if (!w) return;
+    SDL_Event ke{};
+    ke.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
+    ke.key.windowID = w->sdl_id;
+    ke.key.scancode = sc;
+    ke.key.key = SDL_GetKeyFromScancode(sc, SDL_KMOD_NONE, false);
+    ke.key.down = down;
+    route_key(ke, w);
+}
+
+void touch_emit_mouse_move(const WinRef &w, int cx, int cy) {
+    if (!w) return;
+    g_cursor_x.store(w->x + w->cl_left + cx, std::memory_order_relaxed);
+    g_cursor_y.store(w->y + w->cl_top + cy, std::memory_order_relaxed);
+    post_to_window(w->hwnd, WM_MOUSEMOVE, mouse_key_flags(), make_lparam(cx, cy));
+}
+
+void touch_emit_lbutton(const WinRef &w, bool down, int cx, int cy) {
+    if (!w) return;
+    if (down) g_mouse.buttons |= 1u; else g_mouse.buttons &= ~1u;
+    set_vk(1 /*VK_LBUTTON*/, down);
+    input_mouse_push(12, down ? 0x80u : 0u);
+    post_to_window(w->hwnd, down ? WM_LBUTTONDOWN : WM_LBUTTONUP, mouse_key_flags(), make_lparam(cx, cy));
+}
+
+void touch_to_client(const WinRef &w, float nx, float ny, int *out_x, int *out_y) {
+    int cw = std::max(w->cx, 1), ch = std::max(w->cy, 1);
+    double gx = (double)nx * (double)cw;
+    double gy = (double)ny * (double)ch;
+    int dw = 0, dh = 0;
+    if (w->sdl && SDL_GetWindowSizeInPixels(w->sdl, &dw, &dh) && dw > 0 && dh > 0) {
+        // Match mtl_gpu.mm do_present() aspect-fit viewport exactly so letterboxed/pillarboxed modes stay accurate.
+        double scale = std::min((double)dw / (double)cw, (double)dh / (double)ch);
+        double fw = std::floor((double)cw * scale);
+        double fh = std::floor((double)ch * scale);
+        if (fw > 0.0 && fh > 0.0) {
+            double vx = ((double)dw - fw) * 0.5;
+            double vy = ((double)dh - fh) * 0.5;
+            gx = ((double)nx * (double)dw - vx) / fw * (double)cw;
+            gy = ((double)ny * (double)dh - vy) / fh * (double)ch;
+        }
+    }
+    *out_x = std::clamp((int)std::lround(gx), 0, cw - 1);
+    *out_y = std::clamp((int)std::lround(gy), 0, ch - 1);
+}
+
+void touch_release_wasd(const WinRef &w) {
+    if (g_touch.held_w) { touch_emit_key(w, SDL_SCANCODE_W, false); g_touch.held_w = false; }
+    if (g_touch.held_a) { touch_emit_key(w, SDL_SCANCODE_A, false); g_touch.held_a = false; }
+    if (g_touch.held_s) { touch_emit_key(w, SDL_SCANCODE_S, false); g_touch.held_s = false; }
+    if (g_touch.held_d) { touch_emit_key(w, SDL_SCANCODE_D, false); g_touch.held_d = false; }
+}
+
+void touch_schedule_key_tap(const WinRef &w, SDL_Scancode sc, uint64_t now) {
+    if (g_touch.key_tap_active) {
+        if (WinRef pw = get_window(g_touch.key_tap_hwnd)) touch_emit_key(pw, g_touch.key_tap_sc, false);
+        g_touch.key_tap_active = false;
+    }
+    touch_emit_key(w, sc, true);
+    g_touch.key_tap_active = true;
+    g_touch.key_tap_sc = sc;
+    g_touch.key_tap_up_ms = now + 60;
+    g_touch.key_tap_hwnd = w->hwnd;
+}
+
+void touch_schedule_click(const WinRef &w, int cx, int cy, uint64_t down_at, uint64_t now) {
+    if (g_touch.click_stage == 2) {
+        if (WinRef pw = get_window(g_touch.click_hwnd)) touch_emit_lbutton(pw, false, g_touch.click_x, g_touch.click_y);
+        g_touch.click_stage = 0;
+    }
+    g_touch.click_x = cx;
+    g_touch.click_y = cy;
+    g_touch.click_hwnd = w->hwnd;
+    if (down_at <= now) {
+        touch_emit_lbutton(w, true, cx, cy);
+        g_touch.click_stage = 2;
+        g_touch.click_at_ms = now + 45;
+    } else {
+        g_touch.click_stage = 1;
+        g_touch.click_at_ms = down_at;
+    }
+}
+}  // namespace
+
+static void tick_touch_internal() {
+    uint64_t now = now_ms64();
+    WinRef main_w = get_window(g_focus.load() ? g_focus.load() : platform_main_hwnd());
+    bool cam = touch_camera_mode_active();
+    if (cam != g_touch.was_camera) {
+        if (g_touch.was_camera) {
+            touch_release_wasd(main_w);
+            if (g_touch.look_firing && main_w) {
+                touch_emit_lbutton(main_w, false, main_w->cx / 2, main_w->cy / 2);
+                g_touch.look_firing = false;
+            }
+            g_touch.look_active = false;
+            g_touch.move_active = false;
+            g_touch.two_finger_armed = false;
+            g_touch.look_rem_x = g_touch.look_rem_y = 0.0f;
+            g_touch_rel_dx.store(0, std::memory_order_relaxed);
+            g_touch_rel_dy.store(0, std::memory_order_relaxed);
+        } else {
+            if (g_touch.menu_active && g_touch.menu_pressed && main_w) {
+                touch_emit_lbutton(main_w, false, g_touch.menu_x, g_touch.menu_y);
+            }
+            g_touch.menu_active = false;
+            g_touch.menu_pressed = false;
+        }
+        g_touch.was_camera = cam;
+    }
+
+    // Menu hold -> press after 35 ms so BO1 UI_MouseEvent highlights the item before WM_LBUTTONDOWN
+    if (g_touch.menu_active && !g_touch.menu_pressed && main_w && now >= g_touch.menu_down_ms + 35) {
+        touch_emit_mouse_move(main_w, g_touch.menu_x, g_touch.menu_y);
+        touch_emit_lbutton(main_w, true, g_touch.menu_x, g_touch.menu_y);
+        g_touch.menu_pressed = true;
+        g_touch.menu_press_ms = now;
+    }
+
+    // Scheduled quick-tap click state machine
+    if (g_touch.click_stage == 1 && now >= g_touch.click_at_ms) {
+        if (WinRef w = get_window(g_touch.click_hwnd)) {
+            if (!touch_camera_mode_active()) touch_emit_mouse_move(w, g_touch.click_x, g_touch.click_y);
+            touch_emit_lbutton(w, true, g_touch.click_x, g_touch.click_y);
+            g_touch.click_stage = 2;
+            g_touch.click_at_ms = now + 45;
+        } else {
+            g_touch.click_stage = 0;
+        }
+    } else if (g_touch.click_stage == 2 && now >= g_touch.click_at_ms) {
+        if (WinRef w = get_window(g_touch.click_hwnd)) touch_emit_lbutton(w, false, g_touch.click_x, g_touch.click_y);
+        g_touch.click_stage = 0;
+    }
+
+    // Scheduled synthetic key release
+    if (g_touch.key_tap_active && now >= g_touch.key_tap_up_ms) {
+        if (WinRef w = get_window(g_touch.key_tap_hwnd)) touch_emit_key(w, g_touch.key_tap_sc, false);
+        g_touch.key_tap_active = false;
+    }
+}
+
+static void route_touch(const SDL_Event &e, const WinRef &w) {
+    tick_touch_internal();
+    uint64_t now = now_ms64();
+    SDL_FingerID fid = e.tfinger.fingerID;
+    float nx = e.tfinger.x, ny = e.tfinger.y;
+    float dx = e.tfinger.dx, dy = e.tfinger.dy;
+    bool cam = touch_camera_mode_active();
+
+    if (e.type == SDL_EVENT_FINGER_DOWN) {
+        if (!cam) {
+            // Menu mode: snap cursor to exact tapped pixel and delay click 35 ms so hover registers first.
+            if (!g_touch.menu_active) {
+                if (g_touch.click_stage == 2) {
+                    if (WinRef pw = get_window(g_touch.click_hwnd)) touch_emit_lbutton(pw, false, g_touch.click_x, g_touch.click_y);
+                    g_touch.click_stage = 0;
+                } else if (g_touch.click_stage == 1) {
+                    g_touch.click_stage = 0;
+                }
+                int cx = 0, cy = 0;
+                touch_to_client(w, nx, ny, &cx, &cy);
+                touch_emit_mouse_move(w, cx, cy);
+                g_touch.menu_active = true;
+                g_touch.menu_finger = fid;
+                g_touch.menu_down_ms = now;
+                g_touch.menu_press_ms = 0;
+                g_touch.menu_pressed = false;
+                g_touch.menu_x = cx;
+                g_touch.menu_y = cy;
+            }
+            return;
+        }
+
+        // Camera / gameplay mode: left side (< 0.45) = virtual WASD, right side (>= 0.45) = smooth relative camera look
+        bool want_move = (nx < 0.45f) && !g_touch.move_active;
+        if (want_move) {
+            g_touch.move_active = true;
+            g_touch.move_finger = fid;
+            g_touch.move_down_ms = now;
+            g_touch.move_origin_x = nx;
+            g_touch.move_origin_y = ny;
+            g_touch.move_moved = 0.0f;
+            if (g_touch.look_active && now - g_touch.look_down_ms <= 160 && g_touch.look_moved < 0.03f) {
+                g_touch.two_finger_armed = true;
+                g_touch.two_finger_ms = std::min(now, g_touch.look_down_ms);
+                g_touch.two_finger_lifted = 0;
+            }
+        } else if (!g_touch.look_active) {
+            g_touch.look_active = true;
+            g_touch.look_finger = fid;
+            g_touch.look_down_ms = now;
+            g_touch.look_moved = 0.0f;
+            g_touch.look_rem_x = 0.0f;
+            g_touch.look_rem_y = 0.0f;
+            g_touch.look_firing = false;
+            if (g_touch.move_active && now - g_touch.move_down_ms <= 160 && g_touch.move_moved < 0.03f) {
+                g_touch.two_finger_armed = true;
+                g_touch.two_finger_ms = std::min(now, g_touch.move_down_ms);
+                g_touch.two_finger_lifted = 0;
+            } else if (now - g_touch.last_look_tap_ms <= 280) {
+                // Double-tap-and-hold on right half: continuous fire while aiming
+                touch_emit_lbutton(w, true, w->cx / 2, w->cy / 2);
+                g_touch.look_firing = true;
+            }
+        }
+        return;
+    }
+
+    if (e.type == SDL_EVENT_FINGER_MOTION) {
+        if (g_touch.menu_active && fid == g_touch.menu_finger) {
+            int cx = 0, cy = 0;
+            touch_to_client(w, nx, ny, &cx, &cy);
+            g_touch.menu_x = cx;
+            g_touch.menu_y = cy;
+            touch_emit_mouse_move(w, cx, cy);
+            return;
+        }
+        if (g_touch.look_active && fid == g_touch.look_finger) {
+            g_touch.look_moved += fabsf(dx) + fabsf(dy);
+            if (g_touch.look_moved >= 0.03f) g_touch.two_finger_armed = false;
+            // 1:1 physical finger distance in guest pixels; fractional sub-pixels accumulate smoothly.
+            constexpr float kTouchLookSens = 1.25f;
+            g_touch.look_rem_x += dx * (float)std::max(w->cx, 1) * kTouchLookSens;
+            g_touch.look_rem_y += dy * (float)std::max(w->cy, 1) * kTouchLookSens;
+            int32_t ix = (int32_t)truncf(g_touch.look_rem_x);
+            int32_t iy = (int32_t)truncf(g_touch.look_rem_y);
+            g_touch.look_rem_x -= (float)ix;
+            g_touch.look_rem_y -= (float)iy;
+            if (ix || iy) {
+                g_touch_rel_dx.fetch_add(ix, std::memory_order_relaxed);
+                g_touch_rel_dy.fetch_add(iy, std::memory_order_relaxed);
+                g_mouse.dx += ix;
+                g_mouse.dy += iy;
+                if (ix) input_mouse_push(0, (uint32_t)ix);
+                if (iy) input_mouse_push(4, (uint32_t)iy);
+            }
+            return;
+        }
+        if (g_touch.move_active && fid == g_touch.move_finger) {
+            g_touch.move_moved += fabsf(dx) + fabsf(dy);
+            if (g_touch.move_moved >= 0.03f) g_touch.two_finger_armed = false;
+            float aspect = (w->cy > 0) ? (float)w->cx / (float)w->cy : 1.777f;
+            float ox = (nx - g_touch.move_origin_x) * aspect;
+            float oy = ny - g_touch.move_origin_y;
+            constexpr float kDeadzone = 0.04f;
+            bool nw = oy < -kDeadzone;
+            bool ns = oy > kDeadzone;
+            bool na = ox < -kDeadzone;
+            bool nd = ox > kDeadzone;
+            if (nw != g_touch.held_w) { touch_emit_key(w, SDL_SCANCODE_W, nw); g_touch.held_w = nw; }
+            if (ns != g_touch.held_s) { touch_emit_key(w, SDL_SCANCODE_S, ns); g_touch.held_s = ns; }
+            if (na != g_touch.held_a) { touch_emit_key(w, SDL_SCANCODE_A, na); g_touch.held_a = na; }
+            if (nd != g_touch.held_d) { touch_emit_key(w, SDL_SCANCODE_D, nd); g_touch.held_d = nd; }
+            return;
+        }
+        return;
+    }
+
+    if (e.type == SDL_EVENT_FINGER_UP || e.type == SDL_EVENT_FINGER_CANCELED) {
+        if (g_touch.menu_active && fid == g_touch.menu_finger) {
+            int cx = 0, cy = 0;
+            touch_to_client(w, nx, ny, &cx, &cy);
+            touch_emit_mouse_move(w, cx, cy);
+            if (g_touch.menu_pressed) {
+                if (now >= g_touch.menu_press_ms + 40) {
+                    touch_emit_lbutton(w, false, cx, cy);
+                } else {
+                    g_touch.click_x = cx;
+                    g_touch.click_y = cy;
+                    g_touch.click_hwnd = w->hwnd;
+                    g_touch.click_stage = 2;
+                    g_touch.click_at_ms = g_touch.menu_press_ms + 45;
+                }
+            } else if (e.type == SDL_EVENT_FINGER_UP) {
+                // Quick tap lifted before 35 ms: let UI_MouseEvent see the new position, then click cleanly.
+                touch_schedule_click(w, cx, cy, g_touch.menu_down_ms + 35, now);
+            }
+            g_touch.menu_active = false;
+            g_touch.menu_pressed = false;
+            return;
+        }
+        if (g_touch.look_active && fid == g_touch.look_finger) {
+            bool was_firing = g_touch.look_firing;
+            if (was_firing) {
+                touch_emit_lbutton(w, false, w->cx / 2, w->cy / 2);
+                g_touch.look_firing = false;
+            }
+            bool quick_tap = (e.type == SDL_EVENT_FINGER_UP) && !was_firing && (now - g_touch.look_down_ms < 220) && (g_touch.look_moved < 0.025f);
+            g_touch.look_active = false;
+            if (g_touch.two_finger_armed) {
+                g_touch.two_finger_lifted++;
+                if (!g_touch.move_active && g_touch.two_finger_lifted >= 2 && now - g_touch.two_finger_ms < 280) {
+                    touch_schedule_key_tap(w, SDL_SCANCODE_ESCAPE, now);
+                    g_touch.two_finger_armed = false;
+                }
+            } else if (quick_tap) {
+                g_touch.last_look_tap_ms = now;
+                touch_schedule_click(w, w->cx / 2, w->cy / 2, now, now);
+            }
+            return;
+        }
+        if (g_touch.move_active && fid == g_touch.move_finger) {
+            touch_release_wasd(w);
+            bool quick_tap = (e.type == SDL_EVENT_FINGER_UP) && (now - g_touch.move_down_ms < 220) && (g_touch.move_moved < 0.025f);
+            g_touch.move_active = false;
+            if (g_touch.two_finger_armed) {
+                g_touch.two_finger_lifted++;
+                if (!g_touch.look_active && g_touch.two_finger_lifted >= 2 && now - g_touch.two_finger_ms < 280) {
+                    touch_schedule_key_tap(w, SDL_SCANCODE_ESCAPE, now);
+                    g_touch.two_finger_armed = false;
+                }
+            } else if (quick_tap) {
+                touch_schedule_key_tap(w, SDL_SCANCODE_F, now);
+            }
+            return;
+        }
+    }
+}
+
 }  // namespace win
 
 using namespace win;
@@ -1094,6 +1470,14 @@ bool platform_route_event(const SDL_Event &e) {
             return true;
         default: break;
     }
+    if (e.type == SDL_EVENT_FINGER_DOWN || e.type == SDL_EVENT_FINGER_MOTION ||
+        e.type == SDL_EVENT_FINGER_UP || e.type == SDL_EVENT_FINGER_CANCELED) {
+        WinRef w = e.tfinger.windowID ? window_for_sdl(e.tfinger.windowID) : nullptr;
+        if (!w) w = get_window(g_focus.load() ? g_focus.load() : platform_main_hwnd());
+        if (!w) return false;
+        route_touch(e, w);
+        return true;
+    }
     SDL_WindowID wid = 0;
     if (e.type >= SDL_EVENT_WINDOW_FIRST && e.type <= SDL_EVENT_WINDOW_LAST) wid = e.window.windowID;
     else if (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_KEY_UP) wid = e.key.windowID;
@@ -1118,6 +1502,7 @@ bool platform_video_init() {
     mainthread_call([&] {
         // controller input must not depend on SDL's idea of window focus (it drops joystick input for unfocused apps)
         SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+        SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
         if (!SDL_WasInit(SDL_INIT_VIDEO)) {
             if (!SDL_InitSubSystem(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_GAMEPAD)) {
                 LOGW(LC_WIN, "SDL video init failed: %s", SDL_GetError());
@@ -1213,12 +1598,18 @@ void platform_dev_input() {
     }
 }
 
+void platform_tick_touch() {
+    if (mainthread_active() && !on_mainthread()) return;
+    tick_touch_internal();
+}
+
 void platform_pump() {
     if (!SDL_WasInit(SDL_INIT_EVENTS)) return;
     if (mainthread_active() && !on_mainthread()) return;
     platform_dev_input();
     SDL_Event e;
     while (SDL_PollEvent(&e)) platform_route_event(e);
+    tick_touch_internal();
 }
 
 SDL_Window *platform_sdl_window(uint32_t hwnd) {

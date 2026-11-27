@@ -16,6 +16,7 @@ namespace dish {
 bool platform_video_init();                    // SDL_InitSubSystem(VIDEO|EVENTS|GAMEPAD) once; false when no display is available
 void platform_pump();                          // poll and route SDL events; main thread (or the only thread when no main loop is running)
 void platform_dev_input();                     // DISH_DEV_KEYS scripted key presses (test runs); main thread, before polling SDL
+void platform_tick_touch();                    // advance scheduled touch tap clicks / key releases; main thread
 void platform_shutdown();
 bool platform_route_event(const SDL_Event &e); // called by the host loop for events it polled itself
 SDL_Window *platform_sdl_window(uint32_t hwnd);   // nullptr when the window has no SDL backing (child/message-only/unknown)
