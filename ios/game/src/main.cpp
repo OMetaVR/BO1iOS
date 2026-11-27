@@ -400,8 +400,8 @@ int main(int argc, char **argv) {
             else if (e.type == SDL_EVENT_FINGER_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_DOWN) tapped = true;
         }
         if (launched) {
-            platform_tick_touch();
             mainthread_pump(0);
+            platform_tick_touch();
             if (run.done && !screen.is_open()) {
                 pthread_join(guest_thread, nullptr);
                 platform_shutdown();

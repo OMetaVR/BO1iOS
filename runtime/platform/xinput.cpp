@@ -42,12 +42,17 @@ void close_pad(SDL_JoystickID id) {
     for (auto &s : g_slots)
         if (s.pad && s.id == id) { SDL_CloseGamepad(s.pad); s = Slot(); }
 }
-void ensure_init() {   // g_mu held
-    if (g_init) return;
-    g_init = true;
+void ensure_sdl_gamepad_init() {
+    static std::atomic<bool> sdl_ok{false};
+    if (sdl_ok.load(std::memory_order_acquire)) return;
     mainthread_call([] {
         if (!SDL_WasInit(SDL_INIT_GAMEPAD)) SDL_InitSubSystem(SDL_INIT_GAMEPAD | SDL_INIT_EVENTS);
     });
+    sdl_ok.store(true, std::memory_order_release);
+}
+void ensure_init() {   // g_mu held; SDL gamepad subsystem already initialized outside g_mu
+    if (g_init) return;
+    g_init = true;
     int n = 0;
     SDL_JoystickID *ids = SDL_GetGamepads(&n);
     for (int i = 0; ids && i < n; i++) open_pad(ids[i]);
@@ -84,6 +89,7 @@ void read_slot(Slot &s) {
 
 uint32_t get_state(uint32_t idx, uint32_t out, bool ex) {
     if (idx >= 4) return 87;   // ERROR_BAD_ARGUMENTS
+    ensure_sdl_gamepad_init();
     std::lock_guard<std::mutex> lk(g_mu);
     ensure_init();
     if (!g_slots[idx].pad) {
@@ -108,6 +114,7 @@ uint32_t xi_GetState(uint32_t idx, uint32_t out) { return get_state(idx, out, fa
 uint32_t xi_GetStateEx(uint32_t idx, uint32_t out) { return get_state(idx, out, true); }
 uint32_t xi_SetState(uint32_t idx, uint32_t vib) {
     if (idx >= 4) return 87;
+    ensure_sdl_gamepad_init();
     std::lock_guard<std::mutex> lk(g_mu);
     ensure_init();
     if (!g_slots[idx].pad) return ERROR_DEVICE_NOT_CONNECTED_;
@@ -117,6 +124,7 @@ uint32_t xi_SetState(uint32_t idx, uint32_t vib) {
 }
 uint32_t xi_GetCapabilities(uint32_t idx, uint32_t flags, uint32_t caps) {
     if (idx >= 4) return 87;
+    ensure_sdl_gamepad_init();
     std::lock_guard<std::mutex> lk(g_mu);
     ensure_init();
     if (!g_slots[idx].pad) return ERROR_DEVICE_NOT_CONNECTED_;
@@ -134,6 +142,7 @@ uint32_t xi_GetCapabilities(uint32_t idx, uint32_t flags, uint32_t caps) {
 void xi_Enable(uint32_t) {}
 uint32_t xi_GetBatteryInformation(uint32_t idx, uint32_t type, uint32_t info) {
     if (idx >= 4) return 87;
+    ensure_sdl_gamepad_init();
     std::lock_guard<std::mutex> lk(g_mu);
     ensure_init();
     if (!g_slots[idx].pad) return ERROR_DEVICE_NOT_CONNECTED_;
@@ -143,6 +152,7 @@ uint32_t xi_GetBatteryInformation(uint32_t idx, uint32_t type, uint32_t info) {
     return 0;
 }
 uint32_t xi_GetKeystroke(uint32_t idx, uint32_t, uint32_t) {
+    ensure_sdl_gamepad_init();
     std::lock_guard<std::mutex> lk(g_mu);
     ensure_init();
     return idx < 4 && g_slots[idx].pad ? ERROR_EMPTY_ : ERROR_DEVICE_NOT_CONNECTED_;

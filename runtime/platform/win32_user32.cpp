@@ -159,11 +159,14 @@ void compute_frame(uint32_t style, uint32_t exstyle, bool menu, int *l, int *t, 
 
 // ---- display ---------------------------------------------------------------------------------------------------
 static DisplayInfo g_display;
+static std::once_flag g_display_once;
 const DisplayInfo &primary_display() {
-    std::lock_guard<std::mutex> lk(g_mu);
-    if (!g_display.valid) {
-        g_display.valid = true;
-        g_display.name = "\\\\.\\DISPLAY1";
+    // Must NOT hold win::g_mu across on_main(): the main thread locks win::g_mu in event routing / touch ticking,
+    // which would AB-BA deadlock if a guest thread held win::g_mu while waiting on mainthread_call().
+    std::call_once(g_display_once, [] {
+        DisplayInfo d;
+        d.valid = true;
+        d.name = "\\\\.\\DISPLAY1";
         on_main([&] {
             if (!platform_video_init()) return;
             int n = 0;
@@ -172,12 +175,12 @@ const DisplayInfo &primary_display() {
             SDL_DisplayID id = ids[0];
             SDL_free(ids);
             SDL_Rect r;
-            if (SDL_GetDisplayBounds(id, &r)) { g_display.x = r.x; g_display.y = r.y; g_display.w = r.w; g_display.h = r.h; }
-            if (const SDL_DisplayMode *dm = SDL_GetDesktopDisplayMode(id)) g_display.hz = dm->refresh_rate > 0 ? (int)(dm->refresh_rate + 0.5f) : 60;
+            if (SDL_GetDisplayBounds(id, &r)) { d.x = r.x; d.y = r.y; d.w = r.w; d.h = r.h; }
+            if (const SDL_DisplayMode *dm = SDL_GetDesktopDisplayMode(id)) d.hz = dm->refresh_rate > 0 ? (int)(dm->refresh_rate + 0.5f) : 60;
             int cnt = 0;
             SDL_DisplayMode **modes = SDL_GetFullscreenDisplayModes(id, &cnt);
             for (int i = 0; modes && i < cnt; i++)
-                g_display.modes.push_back({modes[i]->w, modes[i]->h, 32, modes[i]->refresh_rate > 0 ? (int)(modes[i]->refresh_rate + 0.5f) : 60});
+                d.modes.push_back({modes[i]->w, modes[i]->h, 32, modes[i]->refresh_rate > 0 ? (int)(modes[i]->refresh_rate + 0.5f) : 60});
             if (modes) SDL_free(modes);
         });
 #if defined(__APPLE__) && TARGET_OS_IPHONE
@@ -186,29 +189,30 @@ const DisplayInfo &primary_display() {
         // height (DISH_METAL_INTERNAL_HEIGHT, default 720), and the same mode list the backend offers (mtl_backend.mm), so the
         // game's default resolution is the one the backend renders at and then upscales to the drawable.
         {
-            double aspect = (g_display.w > 0 && g_display.h > 0) ? (double)std::max(g_display.w, g_display.h) / std::min(g_display.w, g_display.h) : 16.0 / 9.0;
+            double aspect = (d.w > 0 && d.h > 0) ? (double)std::max(d.w, d.h) / std::min(d.w, d.h) : 16.0 / 9.0;
             const char *ih = getenv("DISH_METAL_INTERNAL_HEIGHT");
             int vh = ih ? atoi(ih) : 720;
             if (vh < 480) vh = 720;
-            g_display.modes.clear();
+            d.modes.clear();
             for (int h : {vh}) {   // one mode, the virtual desktop (see MtlD3D9::default_modes)
                 int w = ((int)(h * aspect + 0.5)) & ~1;
-                g_display.modes.push_back({w, h, 32, g_display.hz > 0 ? g_display.hz : 60});
+                d.modes.push_back({w, h, 32, d.hz > 0 ? d.hz : 60});
             }
-            g_display.x = 0;
-            g_display.y = 0;
-            g_display.w = g_display.modes[0].w;
-            g_display.h = g_display.modes[0].h;
+            d.x = 0;
+            d.y = 0;
+            d.w = d.modes[0].w;
+            d.h = d.modes[0].h;
         }
 #endif
-        if (g_display.modes.empty()) {   // headless fallback
-            for (auto m : std::initializer_list<DispMode>{{640, 480, 32, 60}, {800, 600, 32, 60}, {1280, 720, 32, 60}, {1920, 1080, 32, 60}}) g_display.modes.push_back(m);
+        if (d.modes.empty()) {   // headless fallback
+            for (auto m : std::initializer_list<DispMode>{{640, 480, 32, 60}, {800, 600, 32, 60}, {1280, 720, 32, 60}, {1920, 1080, 32, 60}}) d.modes.push_back(m);
         }
-        std::sort(g_display.modes.begin(), g_display.modes.end(), [](const DispMode &a, const DispMode &b) {
+        std::sort(d.modes.begin(), d.modes.end(), [](const DispMode &a, const DispMode &b) {
             return std::tie(a.w, a.h, a.hz) < std::tie(b.w, b.h, b.hz);
         });
-        g_display.modes.erase(std::unique(g_display.modes.begin(), g_display.modes.end(), [](const DispMode &a, const DispMode &b) { return a.w == b.w && a.h == b.h && a.hz == b.hz; }), g_display.modes.end());
-    }
+        d.modes.erase(std::unique(d.modes.begin(), d.modes.end(), [](const DispMode &a, const DispMode &b) { return a.w == b.w && a.h == b.h && a.hz == b.hz; }), d.modes.end());
+        g_display = std::move(d);
+    });
     return g_display;
 }
 
@@ -1204,9 +1208,13 @@ void touch_schedule_click(const WinRef &w, int cx, int cy, uint64_t down_at, uin
 }  // namespace
 
 static void tick_touch_internal() {
+    bool cam = touch_camera_mode_active();
+    if (!g_touch.menu_active && !g_touch.look_active && !g_touch.move_active &&
+        g_touch.click_stage == 0 && !g_touch.key_tap_active && cam == g_touch.was_camera) {
+        return;
+    }
     uint64_t now = now_ms64();
     WinRef main_w = get_window(g_focus.load() ? g_focus.load() : platform_main_hwnd());
-    bool cam = touch_camera_mode_active();
     if (cam != g_touch.was_camera) {
         if (g_touch.was_camera) {
             touch_release_wasd(main_w);
